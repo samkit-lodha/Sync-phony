@@ -163,9 +163,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 function broadcastToTabs(msg) {
-  chrome.tabs.query({ url: 'https://www.youtube.com/watch*' }, (tabs) => {
-    tabs.forEach(tab => {
-      chrome.tabs.sendMessage(tab.id, msg).catch(() => {});
-    });
+  chrome.tabs.query({ url: 'https://www.youtube.com/watch*' }, async (tabs) => {
+    for (const tab of tabs) {
+      try {
+        // Try sending directly first
+        await chrome.tabs.sendMessage(tab.id, msg);
+      } catch {
+        // Content script not present — inject it then retry
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            files: ['content.js']
+          });
+          // Small delay to let the script initialise
+          await new Promise(r => setTimeout(r, 200));
+          await chrome.tabs.sendMessage(tab.id, msg);
+        } catch (err) {
+          console.warn('[Syncphony] Could not inject into tab', tab.id, err.message);
+        }
+      }
+    }
   });
 }
