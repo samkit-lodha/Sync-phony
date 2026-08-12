@@ -1,0 +1,171 @@
+// ─── Syncphony Background Service Worker ───────────────────────────────────
+// Owns the WebSocket connection. All tabs talk to this via chrome.runtime messages.
+
+let ws = null;
+let role = null;
+let serverUrl = null;
+let roomCode = null;
+let clockOffset = 0;
+let reconnectTimer = null;
+let heartbeatInterval = null;
+let pingPongSamples = [];
+
+// ─── Connect ────────────────────────────────────────────────────────────────
+function connect(url, code, r) {
+  // Chrome MV3 service workers cannot resolve 'localhost' — use 127.0.0.1
+  url = url.replace('ws://localhost', 'ws://127.0.0.1')
+           .replace('wss://localhost', 'wss://127.0.0.1');
+
+  serverUrl = url;
+  roomCode  = code;
+  role      = r;
+
+  console.log('[Syncphony] Connecting to', url);
+  if (ws) { ws.onclose = null; ws.close(); }
+  ws = new WebSocket(url);
+
+  ws.onopen = () => {
+    console.log('[Syncphony] WS connected');
+    clearTimeout(reconnectTimer);
+    send({ type: 'join', room: roomCode, role });
+    syncClock();
+    setInterval(syncClock, 30000);
+    broadcastToTabs({ type: 'connection_status', status: 'connected', role });
+  };
+
+  ws.onmessage = (event) => {
+    let msg;
+    try { msg = JSON.parse(event.data); } catch { return; }
+    handleMessage(msg);
+  };
+
+  ws.onerror = (e) => {
+    console.warn('[Syncphony] WS error - is the server running at', url, '?');
+  };
+
+  ws.onclose = (e) => {
+    console.log('[Syncphony] WS closed (code:', e.code, ') reconnecting in 2s');
+    broadcastToTabs({ type: 'connection_status', status: 'disconnected' });
+    clearInterval(heartbeatInterval);
+    heartbeatInterval = null;
+    reconnectTimer = setTimeout(() => connect(serverUrl, roomCode, role), 2000);
+  };
+}
+
+function disconnect() {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  clearInterval(heartbeatInterval);
+  heartbeatInterval = null;
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+  role = null;
+  broadcastToTabs({ type: 'connection_status', status: 'disconnected' });
+}
+
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+// ─── Clock sync (NTP-style ping/pong) ───────────────────────────────────────
+function syncClock() {
+  pingPongSamples = [];
+  for (let i = 0; i < 5; i++) {
+    setTimeout(() => {
+      send({ type: 'ping', clientTime: Date.now() });
+    }, i * 200);
+  }
+}
+
+// ─── Message handler ────────────────────────────────────────────────────────
+function handleMessage(msg) {
+  switch (msg.type) {
+
+    case 'pong': {
+      const now = Date.now();
+      const rtt = now - msg.clientTime;
+      const offset = msg.serverTime - (msg.clientTime + rtt / 2);
+      pingPongSamples.push(offset);
+      if (pingPongSamples.length >= 5) {
+        const sorted = [...pingPongSamples].sort((a, b) => a - b);
+        clockOffset = sorted[Math.floor(sorted.length / 2)];
+        console.log('[Syncphony] Clock offset:', clockOffset, 'ms');
+      }
+      break;
+    }
+
+    case 'room_joined': {
+      console.log('[Syncphony] Room joined, peers:', msg.peerCount);
+      broadcastToTabs({ type: 'room_joined', room: roomCode, peerCount: msg.peerCount, role });
+      if (role === 'admin') startAdminHeartbeat();
+      break;
+    }
+
+    case 'peer_count': {
+      broadcastToTabs({ type: 'peer_count', count: msg.count });
+      break;
+    }
+
+    case 'heartbeat': {
+      if (role === 'peer') {
+        broadcastToTabs({ type: 'heartbeat', ...msg });
+      }
+      break;
+    }
+  }
+}
+
+// ─── Admin heartbeat loop ───────────────────────────────────────────────────
+function startAdminHeartbeat() {
+  clearInterval(heartbeatInterval);
+  heartbeatInterval = setInterval(() => {
+    broadcastToTabs({ type: 'request_player_state' });
+  }, 250);
+}
+
+// ─── Runtime message bridge ──────────────────────────────────────────────────
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  switch (msg.type) {
+
+    case 'connect':
+      connect(msg.serverUrl, msg.roomCode, msg.role);
+      sendResponse({ ok: true });
+      break;
+
+    case 'disconnect':
+      disconnect();
+      sendResponse({ ok: true });
+      break;
+
+    case 'player_state': {
+      if (role === 'admin') {
+        send({
+          type:  'heartbeat',
+          pos:   msg.pos,
+          state: msg.state,
+          t:     Date.now() + clockOffset
+        });
+      }
+      break;
+    }
+
+    case 'get_status':
+      sendResponse({
+        connected:   ws && ws.readyState === WebSocket.OPEN,
+        role,
+        roomCode,
+        clockOffset
+      });
+      break;
+  }
+  return true;
+});
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+function broadcastToTabs(msg) {
+  chrome.tabs.query({ url: 'https://www.youtube.com/watch*' }, (tabs) => {
+    tabs.forEach(tab => {
+      chrome.tabs.sendMessage(tab.id, msg).catch(() => {});
+    });
+  });
+}

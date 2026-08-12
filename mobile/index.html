@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Syncphony</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+    :root {
+      --bg:       #0f0f0f;
+      --surface:  #1a1a1a;
+      --border:   #2a2a2a;
+      --text:     #f1f1f1;
+      --muted:    #777;
+      --orange:   #f97316;
+      --green:    #22c55e;
+      --red:      #ef4444;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ── Header ── */
+    .header {
+      padding: 20px 20px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .logo {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .logo svg { flex-shrink: 0; }
+
+    .logo-text {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.3px;
+    }
+
+    .status-pill {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 99px;
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      transition: all 0.3s;
+    }
+
+    .status-pill.connected  { background: rgba(34,197,94,0.15);  color: var(--green); border-color: rgba(34,197,94,0.3); }
+    .status-pill.connecting { background: rgba(249,115,22,0.15); color: var(--orange); border-color: rgba(249,115,22,0.3); }
+    .status-pill.error      { background: rgba(239,68,68,0.15);  color: var(--red);   border-color: rgba(239,68,68,0.3); }
+
+    /* ── Screens ── */
+    .screen { display: none; flex-direction: column; flex: 1; padding: 24px 20px; gap: 16px; }
+    .screen.active { display: flex; }
+
+    /* ── Join screen ── */
+    .welcome {
+      margin-bottom: 8px;
+    }
+
+    .welcome h1 {
+      font-size: 26px;
+      font-weight: 700;
+      line-height: 1.2;
+      margin-bottom: 6px;
+    }
+
+    .welcome p {
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    input[type="text"], input[type="url"] {
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      color: var(--text);
+      padding: 14px 16px;
+      font-size: 16px; /* 16px prevents iOS zoom */
+      outline: none;
+      transition: border-color 0.2s;
+      width: 100%;
+    }
+
+    input:focus { border-color: var(--orange); }
+    input::placeholder { color: #444; }
+
+    .btn {
+      padding: 16px;
+      border-radius: 14px;
+      border: none;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: opacity 0.2s, transform 0.1s;
+      width: 100%;
+    }
+
+    .btn:active { transform: scale(0.97); opacity: 0.85; }
+
+    .btn-primary  { background: var(--orange); color: #fff; }
+    .btn-secondary { background: var(--surface); color: var(--text); border: 1.5px solid var(--border); }
+    .btn-danger   { background: transparent; color: var(--red); border: 1.5px solid var(--red); }
+    .btn:disabled { opacity: 0.4; pointer-events: none; }
+
+    .divider {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .divider::before, .divider::after {
+      content: '';
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+
+    /* ── QR / share link section ── */
+    .share-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .share-box p {
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    .share-url {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      color: var(--orange);
+      word-break: break-all;
+      font-family: monospace;
+    }
+
+    /* ── Player screen ── */
+    .player-wrap {
+      position: relative;
+      width: 100%;
+      padding-bottom: 56.25%; /* 16:9 */
+      background: #000;
+      border-radius: 14px;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+
+    .player-wrap iframe {
+      position: absolute;
+      top: 0; left: 0;
+      width: 100%; height: 100%;
+      border: none;
+    }
+
+    /* Overlay to capture tap gesture for autoplay */
+    .player-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(0,0,0,0.7);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      cursor: pointer;
+      z-index: 10;
+      border-radius: 14px;
+    }
+
+    .player-overlay.hidden { display: none; }
+
+    .tap-icon {
+      width: 64px;
+      height: 64px;
+      border-radius: 50%;
+      background: rgba(249,115,22,0.2);
+      border: 2px solid var(--orange);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .player-overlay p {
+      color: #fff;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .player-overlay small {
+      color: rgba(255,255,255,0.5);
+      font-size: 12px;
+    }
+
+    /* ── Session info cards ── */
+    .info-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .info-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .info-card .card-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+    .info-card .card-value { font-size: 18px; font-weight: 700; }
+
+    /* ── Sync status bar ── */
+    .sync-bar {
+      background: rgba(34,197,94,0.1);
+      border: 1px solid rgba(34,197,94,0.25);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .sync-bar.buffering {
+      background: rgba(249,115,22,0.1);
+      border-color: rgba(249,115,22,0.25);
+    }
+
+    .sync-bar.paused {
+      background: rgba(119,119,119,0.1);
+      border-color: rgba(119,119,119,0.25);
+    }
+
+    .pulse {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--green);
+      flex-shrink: 0;
+      animation: pulse 1.4s ease-in-out infinite;
+    }
+
+    .sync-bar.buffering .pulse { background: var(--orange); }
+    .sync-bar.paused    .pulse { background: var(--muted); animation: none; }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50%       { opacity: 0.4; transform: scale(0.8); }
+    }
+
+    .sync-bar-text { font-size: 14px; font-weight: 600; }
+    .sync-bar-sub  { font-size: 12px; color: var(--muted); margin-left: auto; }
+
+    /* ── Error ── */
+    .error-box {
+      background: rgba(239,68,68,0.1);
+      border: 1px solid rgba(239,68,68,0.3);
+      border-radius: 12px;
+      padding: 14px 16px;
+      font-size: 13px;
+      color: var(--red);
+      line-height: 1.5;
+      display: none;
+    }
+
+    .error-box.visible { display: block; }
+
+    /* ── Bottom spacer for safe area ── */
+    .safe-bottom { height: env(safe-area-inset-bottom, 16px); }
+  </style>
+</head>
+<body>
+
+  <!-- Header (always visible) -->
+  <div class="header">
+    <div class="logo">
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="12" r="10" stroke="#f97316" stroke-width="1.5"/>
+        <path d="M8 12c0-2.2 1.8-4 4-4s4 1.8 4 4-1.8 4-4 4" stroke="#f97316" stroke-width="1.5" stroke-linecap="round"/>
+        <circle cx="12" cy="12" r="1.5" fill="#f97316"/>
+      </svg>
+      <span class="logo-text">Syncphony</span>
+    </div>
+    <div class="status-pill" id="statusPill">Offline</div>
+  </div>
+
+  <!-- ── Screen 1: Join ── -->
+  <div class="screen active" id="screenJoin">
+
+    <div class="welcome">
+      <h1>Join a session</h1>
+      <p>Enter the server and room details your host shared with you.</p>
+    </div>
+
+    <div class="field">
+      <label>Server URL</label>
+      <input type="url" id="serverUrl" placeholder="ws://192.168.1.42:3000" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+    </div>
+
+    <div class="field">
+      <label>Room Code</label>
+      <input type="text" id="roomCode" placeholder="e.g. violin-session" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+    </div>
+
+    <div class="field">
+      <label>YouTube Video URL</label>
+      <input type="url" id="videoUrl" placeholder="https://youtube.com/watch?v=..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+      <small style="color:var(--muted);font-size:12px;margin-top:2px">Paste the same video the host is playing</small>
+    </div>
+
+    <div class="error-box" id="errorBox"></div>
+
+    <button class="btn btn-primary" id="btnJoin">Join Session</button>
+
+    <div class="divider">or share this page</div>
+
+    <div class="share-box">
+      <p>Send this link to your listeners — they open it on their phone, no app install needed.</p>
+      <div class="share-url" id="shareUrl"></div>
+      <button class="btn btn-secondary" id="btnCopy" style="margin-top:4px">Copy Link</button>
+    </div>
+
+  </div>
+
+  <!-- ── Screen 2: Player (listening) ── -->
+  <div class="screen" id="screenPlayer">
+
+    <!-- YouTube embed -->
+    <div class="player-wrap">
+      <iframe
+        id="ytPlayer"
+        src=""
+        allow="autoplay; encrypted-media"
+        allowfullscreen
+      ></iframe>
+
+      <!-- Tap-to-start overlay (bypasses mobile autoplay block) -->
+      <div class="player-overlay" id="playerOverlay">
+        <div class="tap-icon">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+            <polygon points="6,3 20,12 6,21" fill="#f97316"/>
+          </svg>
+        </div>
+        <p>Tap to join audio</p>
+        <small>Connects your headphones to the session</small>
+      </div>
+    </div>
+
+    <!-- Sync status -->
+    <div class="sync-bar" id="syncBar">
+      <div class="pulse" id="syncPulse"></div>
+      <span class="sync-bar-text" id="syncText">Waiting for host…</span>
+      <span class="sync-bar-sub" id="syncSub"></span>
+    </div>
+
+    <!-- Stats -->
+    <div class="info-grid">
+      <div class="info-card">
+        <span class="card-label">Room</span>
+        <span class="card-value" id="infoRoom" style="font-size:14px;margin-top:2px">—</span>
+      </div>
+      <div class="info-card">
+        <span class="card-label">Clock offset</span>
+        <span class="card-value" id="infoClock">—</span>
+      </div>
+      <div class="info-card">
+        <span class="card-label">Drift</span>
+        <span class="card-value" id="infoDrift">—</span>
+      </div>
+      <div class="info-card">
+        <span class="card-label">Corrections</span>
+        <span class="card-value" id="infoCorrections">0</span>
+      </div>
+    </div>
+
+    <button class="btn btn-danger" id="btnLeave">Leave Session</button>
+    <div class="safe-bottom"></div>
+
+  </div>
+
+  <script>
+  // ─── Syncphony Mobile Web App ───────────────────────────────────────────────
+
+  // ── State ──
+  let ws             = null;
+  let clockOffset    = 0;
+  let watchdogTimer  = null;
+  let nudgeTimer     = null;
+  let reconnectTimer = null;
+  let playerReady    = false;
+  let tapUnlocked    = false;
+  let corrections    = 0;
+  let serverUrl      = '';
+  let roomCode       = '';
+
+  const WATCHDOG_TIMEOUT = 600;
+  const DRIFT_IGNORE     = 0.08;
+  const DRIFT_NUDGE      = 0.50;
+
+  // ── Elements ──
+  const statusPill     = document.getElementById('statusPill');
+  const screenJoin     = document.getElementById('screenJoin');
+  const screenPlayer   = document.getElementById('screenPlayer');
+  const errorBox       = document.getElementById('errorBox');
+  const ytPlayer       = document.getElementById('ytPlayer');
+  const playerOverlay  = document.getElementById('playerOverlay');
+  const syncBar        = document.getElementById('syncBar');
+  const syncText       = document.getElementById('syncText');
+  const syncSub        = document.getElementById('syncSub');
+  const infoRoom       = document.getElementById('infoRoom');
+  const infoClock      = document.getElementById('infoClock');
+  const infoDrift      = document.getElementById('infoDrift');
+  const infoCorrections= document.getElementById('infoCorrections');
+  const shareUrlEl     = document.getElementById('shareUrl');
+  const serverUrlInput = document.getElementById('serverUrl');
+  const roomCodeInput  = document.getElementById('roomCode');
+  const videoUrlInput  = document.getElementById('videoUrl');
+
+  // ── Share link ──
+  shareUrlEl.textContent = window.location.href;
+
+  // ── Pre-fill from URL params (host can share a full link) ──
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('server'))  serverUrlInput.value = params.get('server');
+  if (params.get('room'))    roomCodeInput.value   = params.get('room');
+  if (params.get('video'))   videoUrlInput.value   = params.get('video');
+
+  // Load saved prefs
+  try {
+    if (localStorage.getItem('sp_server')) serverUrlInput.value = localStorage.getItem('sp_server');
+    if (localStorage.getItem('sp_room'))   roomCodeInput.value  = localStorage.getItem('sp_room');
+  } catch {}
+
+  // Update share link dynamically
+  function updateShareLink() {
+    const base   = window.location.origin + window.location.pathname;
+    const server = serverUrlInput.value.trim();
+    const room   = roomCodeInput.value.trim();
+    const video  = videoUrlInput.value.trim();
+    const p      = new URLSearchParams();
+    if (server) p.set('server', server);
+    if (room)   p.set('room',   room);
+    if (video)  p.set('video',  video);
+    shareUrlEl.textContent = base + (p.toString() ? '?' + p.toString() : '');
+  }
+
+  [serverUrlInput, roomCodeInput, videoUrlInput].forEach(el => {
+    el.addEventListener('input', updateShareLink);
+  });
+  updateShareLink();
+
+  // ── Copy link ──
+  document.getElementById('btnCopy').addEventListener('click', () => {
+    navigator.clipboard.writeText(shareUrlEl.textContent).then(() => {
+      document.getElementById('btnCopy').textContent = 'Copied!';
+      setTimeout(() => { document.getElementById('btnCopy').textContent = 'Copy Link'; }, 2000);
+    });
+  });
+
+  // ── Extract YouTube video ID ──
+  function extractVideoId(url) {
+    try {
+      const u = new URL(url);
+      return u.searchParams.get('v') ||
+             u.pathname.split('/').pop() ||
+             null;
+    } catch { return null; }
+  }
+
+  // ── Join button ──
+  document.getElementById('btnJoin').addEventListener('click', () => {
+    const server  = serverUrlInput.value.trim();
+    const room    = roomCodeInput.value.trim();
+    const videoRaw= videoUrlInput.value.trim();
+
+    if (!server) return showError('Please enter the server URL.');
+    if (!room)   return showError('Please enter the room code.');
+    if (!videoRaw) return showError('Please enter the YouTube video URL.');
+
+    const videoId = extractVideoId(videoRaw);
+    if (!videoId) return showError('Could not extract video ID from that URL. Make sure it\'s a valid YouTube link.');
+
+    try {
+      localStorage.setItem('sp_server', server);
+      localStorage.setItem('sp_room',   room);
+    } catch {}
+
+    serverUrl = server;
+    roomCode  = room;
+
+    // Load the YouTube embed
+    ytPlayer.src = `https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=0&controls=1&rel=0&modestbranding=1`;
+
+    showScreen('player');
+    setStatus('connecting', 'Connecting…');
+    connect(server, room);
+  });
+
+  // ── Leave ──
+  document.getElementById('btnLeave').addEventListener('click', () => {
+    disconnect();
+    showScreen('join');
+    setStatus('', 'Offline');
+    ytPlayer.src = '';
+    playerReady  = false;
+    tapUnlocked  = false;
+    corrections  = 0;
+    playerOverlay.classList.remove('hidden');
+  });
+
+  // ── Tap overlay — unlocks autoplay on mobile ──
+  playerOverlay.addEventListener('click', () => {
+    tapUnlocked = true;
+    playerOverlay.classList.add('hidden');
+    // Try to play immediately if we already have a heartbeat state
+    getIframePlayer()?.contentWindow?.postMessage(
+      JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
+      '*'
+    );
+  });
+
+  // ── YouTube IFrame postMessage API ──
+  // We use postMessage to control the iframe since we can't access its DOM
+  function ytCommand(func, args = []) {
+    if (!tapUnlocked) return; // don't play until user taps
+    ytPlayer.contentWindow?.postMessage(
+      JSON.stringify({ event: 'command', func, args }),
+      '*'
+    );
+  }
+
+  function getIframePlayer() { return ytPlayer; }
+
+  // Listen for messages back from the YouTube iframe
+  let currentYTState = -1;
+  let currentYTTime  = 0;
+
+  window.addEventListener('message', (e) => {
+    if (e.source !== ytPlayer.contentWindow) return;
+    let data;
+    try { data = JSON.parse(e.data); } catch { return; }
+
+    if (data.event === 'onReady') {
+      playerReady = true;
+      console.log('[Syncphony] YT iframe ready');
+    }
+
+    if (data.event === 'onStateChange') {
+      currentYTState = data.info;
+    }
+
+    if (data.event === 'infoDelivery' && data.info) {
+      if (data.info.currentTime !== undefined) {
+        currentYTTime = data.info.currentTime;
+      }
+    }
+  });
+
+  // Poll current time from iframe every 500ms
+  setInterval(() => {
+    if (playerReady) {
+      ytPlayer.contentWindow?.postMessage(
+        JSON.stringify({ event: 'listening', id: 1 }),
+        '*'
+      );
+    }
+  }, 500);
+
+  // ── WebSocket connection ──
+  function connect(url, room) {
+    if (ws) { ws.onclose = null; ws.close(); }
+
+    // Normalize localhost
+    url = url.replace('ws://localhost', 'ws://127.0.0.1')
+             .replace('wss://localhost', 'wss://127.0.0.1');
+
+    ws = new WebSocket(url);
+
+    ws.onopen = () => {
+      console.log('[Syncphony] WS connected');
+      clearTimeout(reconnectTimer);
+      ws.send(JSON.stringify({ type: 'join', room, role: 'peer' }));
+      syncClock();
+    };
+
+    ws.onmessage = ({ data }) => {
+      let msg;
+      try { msg = JSON.parse(data); } catch { return; }
+      handleMessage(msg);
+    };
+
+    ws.onerror = () => {
+      setStatus('error', 'Connection failed');
+      showSyncBar('paused', 'Cannot reach server', '');
+    };
+
+    ws.onclose = () => {
+      setStatus('error', 'Disconnected');
+      showSyncBar('paused', 'Disconnected — reconnecting…', '');
+      reconnectTimer = setTimeout(() => connect(serverUrl, roomCode), 3000);
+      // Pause on disconnect
+      ytCommand('pauseVideo');
+    };
+  }
+
+  function disconnect() {
+    clearTimeout(reconnectTimer);
+    clearTimeout(watchdogTimer);
+    if (ws) { ws.onclose = null; ws.close(); ws = null; }
+  }
+
+  function send(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  }
+
+  // ── NTP clock sync ──
+  let pingSamples = [];
+
+  function syncClock() {
+    pingSamples = [];
+    for (let i = 0; i < 5; i++) {
+      setTimeout(() => {
+        send({ type: 'ping', clientTime: Date.now() });
+      }, i * 200);
+    }
+  }
+
+  // ── Message handler ──
+  function handleMessage(msg) {
+    switch (msg.type) {
+
+      case 'pong': {
+        const now    = Date.now();
+        const rtt    = now - msg.clientTime;
+        const offset = msg.serverTime - (msg.clientTime + rtt / 2);
+        pingSamples.push(offset);
+        if (pingSamples.length >= 5) {
+          const sorted = [...pingSamples].sort((a, b) => a - b);
+          clockOffset  = sorted[Math.floor(sorted.length / 2)];
+          infoClock.textContent = `${clockOffset > 0 ? '+' : ''}${clockOffset}ms`;
+        }
+        break;
+      }
+
+      case 'room_joined': {
+        setStatus('connected', 'Connected');
+        infoRoom.textContent = msg.room || roomCode;
+        showSyncBar('waiting', 'Waiting for host to play…', '');
+        console.log('[Syncphony] Joined room as peer');
+        break;
+      }
+
+      case 'heartbeat': {
+        applyHeartbeat(msg);
+        break;
+      }
+
+      case 'error': {
+        showError(msg.message);
+        break;
+      }
+    }
+  }
+
+  // ── Drift correction ──
+  function applyHeartbeat(msg) {
+    // Reset watchdog
+    clearTimeout(watchdogTimer);
+    watchdogTimer = setTimeout(() => {
+      console.log('[Syncphony] Watchdog fired — pausing');
+      ytCommand('pauseVideo');
+      showSyncBar('paused', 'Host disconnected', '');
+    }, WATCHDOG_TIMEOUT);
+
+    const { pos, state, t } = msg;
+    const elapsed     = (Date.now() - (t - clockOffset)) / 1000;
+    const expectedPos = pos + (state === 'playing' ? elapsed : 0);
+
+    // ── Paused / buffering ──
+    if (state === 'paused') {
+      ytCommand('pauseVideo');
+      ytCommand('seekTo', [pos, true]);
+      showSyncBar('paused', 'Host paused', formatTime(pos));
+      return;
+    }
+
+    if (state === 'buffering') {
+      ytCommand('pauseVideo');
+      showSyncBar('buffering', 'Host is buffering…', '');
+      return;
+    }
+
+    // ── Playing ──
+    if (!tapUnlocked) {
+      // User hasn't tapped yet — show prompt
+      showSyncBar('waiting', 'Tap the video to start audio', formatTime(expectedPos));
+      return;
+    }
+
+    const delta = expectedPos - currentYTTime;
+    infoDrift.textContent = `${delta > 0 ? '+' : ''}${(delta * 1000).toFixed(0)}ms`;
+
+    if (Math.abs(delta) > DRIFT_NUDGE) {
+      console.log('[Syncphony] Hard seek, delta:', delta.toFixed(3));
+      ytCommand('seekTo', [expectedPos, true]);
+      ytCommand('playVideo');
+      corrections++;
+      infoCorrections.textContent = corrections;
+      showSyncBar('synced', 'Resynced', formatTime(expectedPos));
+
+    } else if (Math.abs(delta) > DRIFT_IGNORE) {
+      // Can't change playback rate via postMessage API easily —
+      // use a micro-seek instead (seek to slightly ahead/behind)
+      ytCommand('seekTo', [expectedPos, true]);
+      clearTimeout(nudgeTimer);
+      corrections++;
+      infoCorrections.textContent = corrections;
+
+    } else {
+      showSyncBar('synced', 'In sync ✓', formatTime(expectedPos));
+    }
+
+    // Ensure playing
+    if (currentYTState !== 1) ytCommand('playVideo');
+  }
+
+  // ── UI helpers ──
+  function showScreen(name) {
+    screenJoin.classList.remove('active');
+    screenPlayer.classList.remove('active');
+    document.getElementById('screen' + name.charAt(0).toUpperCase() + name.slice(1))
+            .classList.add('active');
+  }
+
+  function setStatus(type, text) {
+    statusPill.className = 'status-pill' + (type ? ' ' + type : '');
+    statusPill.textContent = text;
+  }
+
+  function showSyncBar(type, text, sub) {
+    syncBar.className = 'sync-bar ' + (type === 'synced' ? '' : type);
+    syncText.textContent = text;
+    syncSub.textContent  = sub || '';
+  }
+
+  function showError(msg) {
+    errorBox.textContent = msg;
+    errorBox.classList.add('visible');
+    setTimeout(() => errorBox.classList.remove('visible'), 4000);
+  }
+
+  function formatTime(secs) {
+    if (isNaN(secs)) return '';
+    const m = Math.floor(secs / 60);
+    const s = Math.floor(secs % 60).toString().padStart(2, '0');
+    return `${m}:${s}`;
+  }
+
+  </script>
+</body>
+</html>
