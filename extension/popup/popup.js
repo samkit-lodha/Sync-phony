@@ -131,11 +131,12 @@ setInterval(() => {
 chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
   if (chrome.runtime.lastError) return;
   if (status && status.connected) {
-    currentRoomCode  = status.roomCode || '';
+    currentRoomCode = status.roomCode || '';
     showScreen('connected');
     setStatus('connected');
-    infoRoom.textContent = status.roomCode || '—';
-    infoRole.textContent = status.role === 'admin' ? '🎻 Host' : '🎧 Listener';
+    infoRoom.textContent  = status.roomCode || '—';
+    infoRole.textContent  = status.role === 'admin' ? '🎻 Host' : '🎧 Listener';
+    infoPeers.textContent = status.peerCount || 0;   // ← fix
     adminControls.classList.toggle('hidden', status.role !== 'admin');
     peerStatus.classList.toggle('hidden', status.role !== 'peer');
   }

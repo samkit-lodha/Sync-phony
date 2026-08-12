@@ -6,6 +6,7 @@ let role = null;
 let serverUrl = null;
 let roomCode = null;
 let clockOffset = 0;
+let peerCount = 0;
 let reconnectTimer = null;
 let heartbeatInterval = null;
 let pingPongSamples = [];
@@ -96,13 +97,18 @@ function handleMessage(msg) {
 
     case 'room_joined': {
       console.log('[Syncphony] Room joined, peers:', msg.peerCount);
-      broadcastToTabs({ type: 'room_joined', room: roomCode, peerCount: msg.peerCount, role });
+      peerCount = msg.peerCount;
+      const roomMsg = { type: 'room_joined', room: roomCode, peerCount: msg.peerCount, role };
+      broadcastToTabs(roomMsg);
+      sendToPopup(roomMsg);           // ← also tell the popup directly
       if (role === 'admin') startAdminHeartbeat();
       break;
     }
 
     case 'peer_count': {
+      peerCount = msg.count;
       broadcastToTabs({ type: 'peer_count', count: msg.count });
+      sendToPopup({ type: 'peer_count', count: msg.count }); // ← real time in popup
       break;
     }
 
@@ -154,7 +160,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         connected:   ws && ws.readyState === WebSocket.OPEN,
         role,
         roomCode,
-        clockOffset
+        clockOffset,
+        peerCount
       });
       break;
   }
@@ -183,5 +190,11 @@ function broadcastToTabs(msg) {
         }
       }
     }
+  });
+}
+
+function sendToPopup(msg) {
+  chrome.runtime.sendMessage(msg).catch(() => {
+    // popup not open — that's fine, ignore
   });
 }
