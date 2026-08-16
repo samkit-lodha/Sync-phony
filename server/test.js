@@ -221,10 +221,20 @@ async function testPhase4() {
   await sleep(300);
 
   try {
-    const admin = await openWS(), peer = await openWS();
-    send(admin,{type:'join',room:'dc2',role:'admin'}); send(peer,{type:'join',room:'dc2',role:'peer'});
-    await waitFor(admin,m=>m.type==='room_joined'); await waitFor(peer,m=>m.type==='room_joined');
-    await waitFor(admin,m=>m.type==='peer_count'&&m.count===1);
+    const admin = await openWS();
+    send(admin,{type:'join',room:'dc2',role:'admin'});
+    await waitFor(admin,m=>m.type==='room_joined');
+
+    // Arm the waiter BEFORE the peer joins. The server broadcasts peer_count the
+    // instant it processes the join, and waitFor detaches its listener on first
+    // match — so a waiter registered afterwards has already missed the frame,
+    // because ws discards emitted events when no listener is attached. This is
+    // the same ordering the terminate() checks rely on.
+    const joined = waitFor(admin,m=>m.type==='peer_count'&&m.count===1);
+    const peer = await openWS();
+    send(peer,{type:'join',room:'dc2',role:'peer'});
+    await joined;
+
     const p = waitFor(admin,m=>m.type==='peer_count',3000);
     peer.terminate();
     const msg = await p;

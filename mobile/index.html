@@ -431,6 +431,10 @@
   let clockOffset    = 0;
   let watchdogTimer  = null;
   let nudgeTimer     = null;
+  let nudgeCheckTimer= null;
+  let nudgeRate      = null;  // rate we're currently nudging at, null = none
+  let rateNudgeWorks = true;  // flipped false if the player refuses fractional rates
+  let lastSeekAt     = 0;
   let reconnectTimer = null;
   let playerReady    = false;
   let tapUnlocked    = false;
@@ -441,6 +445,8 @@
   const WATCHDOG_TIMEOUT = 600;
   const DRIFT_IGNORE     = 0.08;
   const DRIFT_NUDGE      = 0.50;
+  const NUDGE_MAX_MS     = 1500;
+  const SEEK_COOLDOWN    = 1500;
 
   // ── Elements ──
   const statusPill     = document.getElementById('statusPill');
@@ -544,12 +550,16 @@
   // ── Leave ──
   document.getElementById('btnLeave').addEventListener('click', () => {
     disconnect();
+    endNudge();
     showScreen('join');
     setStatus('', 'Offline');
     ytPlayer.src = '';
     playerReady  = false;
     tapUnlocked  = false;
     corrections  = 0;
+    currentYTTime = 0;
+    ytTimeStamp   = 0;
+    currentYTState = -1;
     playerOverlay.classList.remove('hidden');
   });
 
@@ -579,6 +589,8 @@
   // Listen for messages back from the YouTube iframe
   let currentYTState = -1;
   let currentYTTime  = 0;
+  let ytTimeStamp    = 0;     // Date.now() when currentYTTime was last reported
+  let currentYTRate  = 1;
 
   window.addEventListener('message', (e) => {
     if (e.source !== ytPlayer.contentWindow) return;
@@ -597,19 +609,34 @@
     if (data.event === 'infoDelivery' && data.info) {
       if (data.info.currentTime !== undefined) {
         currentYTTime = data.info.currentTime;
+        ytTimeStamp   = Date.now();
       }
+      if (data.info.playerState  !== undefined) currentYTState = data.info.playerState;
+      if (data.info.playbackRate !== undefined) currentYTRate  = data.info.playbackRate;
     }
   });
 
-  // Poll current time from iframe every 500ms
-  setInterval(() => {
-    if (playerReady) {
-      ytPlayer.contentWindow?.postMessage(
-        JSON.stringify({ event: 'listening', id: 1 }),
-        '*'
-      );
-    }
-  }, 500);
+  // The iframe stays silent until we introduce ourselves — it only begins emitting
+  // onReady / infoDelivery once it has received a 'listening' message.
+  // This must NOT be gated on playerReady: playerReady is set from onReady, and
+  // onReady only arrives in reply to this, so gating it deadlocks the handshake
+  // and currentYTTime never leaves 0.
+  function ytListen() {
+    ytPlayer.contentWindow?.postMessage(
+      JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }),
+      '*'
+    );
+  }
+
+  ytPlayer.addEventListener('load', () => { playerReady = false; ytListen(); });
+  setInterval(ytListen, 250);
+
+  // infoDelivery lands every few hundred ms, so a raw reading can be staler than
+  // our entire 80ms nudge threshold. Extrapolate forward from the last report.
+  function estimatedYTTime() {
+    if (currentYTState !== 1 || !ytTimeStamp) return currentYTTime;  // 1 = playing
+    return currentYTTime + ((Date.now() - ytTimeStamp) / 1000) * (currentYTRate || 1);
+  }
 
   // ── WebSocket connection ──
   function connect(url, room) {
@@ -713,6 +740,7 @@
     clearTimeout(watchdogTimer);
     watchdogTimer = setTimeout(() => {
       console.log('[Syncphony] Watchdog fired — pausing');
+      endNudge();
       ytCommand('pauseVideo');
       showSyncBar('paused', 'Host disconnected', '');
     }, WATCHDOG_TIMEOUT);
@@ -723,6 +751,7 @@
 
     // ── Paused / buffering ──
     if (state === 'paused') {
+      endNudge();
       ytCommand('pauseVideo');
       ytCommand('seekTo', [pos, true]);
       showSyncBar('paused', 'Host paused', formatTime(pos));
@@ -730,6 +759,7 @@
     }
 
     if (state === 'buffering') {
+      endNudge();
       ytCommand('pauseVideo');
       showSyncBar('buffering', 'Host is buffering…', '');
       return;
@@ -742,31 +772,76 @@
       return;
     }
 
-    const delta = expectedPos - currentYTTime;
+    const delta = expectedPos - estimatedYTTime();
     infoDrift.textContent = `${delta > 0 ? '+' : ''}${(delta * 1000).toFixed(0)}ms`;
 
     if (Math.abs(delta) > DRIFT_NUDGE) {
       console.log('[Syncphony] Hard seek, delta:', delta.toFixed(3));
-      ytCommand('seekTo', [expectedPos, true]);
-      ytCommand('playVideo');
-      corrections++;
-      infoCorrections.textContent = corrections;
+      endNudge();
+      hardSeek(expectedPos);
       showSyncBar('synced', 'Resynced', formatTime(expectedPos));
 
     } else if (Math.abs(delta) > DRIFT_IGNORE) {
-      // Can't change playback rate via postMessage API easily —
-      // use a micro-seek instead (seek to slightly ahead/behind)
-      ytCommand('seekTo', [expectedPos, true]);
-      clearTimeout(nudgeTimer);
-      corrections++;
-      infoCorrections.textContent = corrections;
+      // Nudge the playback rate rather than seeking. Heartbeats arrive 4x/sec, so
+      // seeking here means seeking 4x/sec for as long as the drift lasts — audible
+      // as a stutter. A ±8% rate change held for a second or so is not.
+      if (rateNudgeWorks) {
+        startNudge(delta > 0 ? 1.08 : 0.92);
+        showSyncBar('synced', 'Nudging into sync', formatTime(expectedPos));
+      } else if (Date.now() - lastSeekAt > SEEK_COOLDOWN) {
+        hardSeek(expectedPos);   // rate nudging unavailable — seek, but sparingly
+        showSyncBar('synced', 'Resynced', formatTime(expectedPos));
+      }
 
     } else {
+      endNudge();
       showSyncBar('synced', 'In sync ✓', formatTime(expectedPos));
     }
 
     // Ensure playing
     if (currentYTState !== 1) ytCommand('playVideo');
+  }
+
+  function hardSeek(pos) {
+    ytCommand('seekTo', [pos, true]);
+    ytCommand('playVideo');
+    lastSeekAt = Date.now();
+    countCorrection();
+  }
+
+  function startNudge(rate) {
+    if (nudgeRate === rate) return;   // already leaning this way, let it work
+    nudgeRate = rate;
+    ytCommand('setPlaybackRate', [rate]);
+    countCorrection();
+
+    // YouTube quantises playback rate on some videos and will silently ignore a
+    // request it doesn't support. If ours hasn't taken effect within a second,
+    // stop trying and fall back to cooldown-limited seeks for the rest of the session.
+    clearTimeout(nudgeCheckTimer);
+    nudgeCheckTimer = setTimeout(() => {
+      if (nudgeRate !== null && Math.abs(currentYTRate - nudgeRate) > 0.01) {
+        console.warn('[Syncphony] Player ignored setPlaybackRate — falling back to seeks');
+        rateNudgeWorks = false;
+        endNudge();
+      }
+    }, 1000);
+
+    clearTimeout(nudgeTimer);
+    nudgeTimer = setTimeout(endNudge, NUDGE_MAX_MS);
+  }
+
+  function endNudge() {
+    clearTimeout(nudgeTimer);
+    clearTimeout(nudgeCheckTimer);
+    if (nudgeRate === null) return;
+    nudgeRate = null;
+    ytCommand('setPlaybackRate', [1]);
+  }
+
+  function countCorrection() {
+    corrections++;
+    infoCorrections.textContent = corrections;
   }
 
   // ── UI helpers ──

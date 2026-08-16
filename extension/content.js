@@ -61,8 +61,11 @@
       pause();
     }, WATCHDOG_TIMEOUT);
 
-    const { pos, state, t } = msg;
-    const elapsed     = (Date.now() - t) / 1000;
+    // `t` is server time; `clockOffset` (serverTime - ourLocalTime) comes from the
+    // background worker's NTP handshake. Subtracting it puts `t` on our own clock,
+    // so `elapsed` measures real staleness rather than our drift from the server.
+    const { pos, state, t, clockOffset = 0 } = msg;
+    const elapsed     = (Date.now() - (t - clockOffset)) / 1000;
     const expectedPos = pos + (state === 'playing' ? elapsed : 0);
 
     if (state === 'paused' || state === 'buffering') {

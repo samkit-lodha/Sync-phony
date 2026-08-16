@@ -9,6 +9,7 @@ let clockOffset = 0;
 let peerCount = 0;
 let reconnectTimer = null;
 let heartbeatInterval = null;
+let clockSyncInterval = null;
 let pingPongSamples = [];
 
 // ─── Connect ────────────────────────────────────────────────────────────────
@@ -30,7 +31,8 @@ function connect(url, code, r) {
     clearTimeout(reconnectTimer);
     send({ type: 'join', room: roomCode, role });
     syncClock();
-    setInterval(syncClock, 30000);
+    clearInterval(clockSyncInterval);   // reconnects would otherwise stack these up
+    clockSyncInterval = setInterval(syncClock, 30000);
     broadcastToTabs({ type: 'connection_status', status: 'connected', role });
   };
 
@@ -49,6 +51,8 @@ function connect(url, code, r) {
     broadcastToTabs({ type: 'connection_status', status: 'disconnected' });
     clearInterval(heartbeatInterval);
     heartbeatInterval = null;
+    clearInterval(clockSyncInterval);
+    clockSyncInterval = null;
     reconnectTimer = setTimeout(() => connect(serverUrl, roomCode, role), 2000);
   };
 }
@@ -57,6 +61,8 @@ function disconnect() {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   clearInterval(heartbeatInterval);
   heartbeatInterval = null;
+  clearInterval(clockSyncInterval);
+  clockSyncInterval = null;
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   role = null;
   broadcastToTabs({ type: 'connection_status', status: 'disconnected' });
@@ -114,7 +120,10 @@ function handleMessage(msg) {
 
     case 'heartbeat': {
       if (role === 'peer') {
-        broadcastToTabs({ type: 'heartbeat', ...msg });
+        // msg.t is stamped in SERVER time by the admin. The content script has no
+        // WebSocket of its own, so it can't know our clock offset — ship it along
+        // so it can convert msg.t back into this machine's local clock.
+        broadcastToTabs({ type: 'heartbeat', ...msg, clockOffset });
       }
       break;
     }
