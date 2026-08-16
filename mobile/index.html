@@ -436,15 +436,21 @@
   let rateNudgeWorks = true;  // flipped false if the player refuses fractional rates
   let lastSeekAt     = 0;
   let reconnectTimer = null;
+  let clockSyncInterval = null;
   let playerReady    = false;
   let tapUnlocked    = false;
   let corrections    = 0;
   let serverUrl      = '';
   let roomCode       = '';
 
+  let lastState      = null;
+  let resyncUntil    = 0;
+
   const WATCHDOG_TIMEOUT = 600;
   const DRIFT_IGNORE     = 0.08;
   const DRIFT_NUDGE      = 0.50;
+  const DRIFT_SNAP       = 0.12;   // tighter hard-seek threshold just after a transition
+  const RESYNC_WINDOW    = 1200;
   const NUDGE_MAX_MS     = 1500;
   const SEEK_COOLDOWN    = 1500;
 
@@ -560,6 +566,8 @@
     currentYTTime = 0;
     ytTimeStamp   = 0;
     currentYTState = -1;
+    lastState     = null;
+    resyncUntil   = 0;
     playerOverlay.classList.remove('hidden');
   });
 
@@ -567,6 +575,8 @@
   playerOverlay.addEventListener('click', () => {
     tapUnlocked = true;
     playerOverlay.classList.add('hidden');
+    // Playback is starting cold here, so allow hard snapping for a moment.
+    resyncUntil = Date.now() + RESYNC_WINDOW;
     // Try to play immediately if we already have a heartbeat state
     getIframePlayer()?.contentWindow?.postMessage(
       JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
@@ -653,6 +663,10 @@
       clearTimeout(reconnectTimer);
       ws.send(JSON.stringify({ type: 'join', room, role: 'peer' }));
       syncClock();
+      // Re-sync periodically. Phone clocks drift, and a session can run for an
+      // entire performance — a single estimate taken at join time goes stale.
+      clearInterval(clockSyncInterval);
+      clockSyncInterval = setInterval(syncClock, 30000);
     };
 
     ws.onmessage = ({ data }) => {
@@ -678,6 +692,8 @@
   function disconnect() {
     clearTimeout(reconnectTimer);
     clearTimeout(watchdogTimer);
+    clearInterval(clockSyncInterval);
+    clockSyncInterval = null;
     if (ws) { ws.onclose = null; ws.close(); ws = null; }
   }
 
@@ -687,13 +703,14 @@
 
   // ── NTP clock sync ──
   let pingSamples = [];
+  const CLOCK_SAMPLES = 8;
 
   function syncClock() {
     pingSamples = [];
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < CLOCK_SAMPLES; i++) {
       setTimeout(() => {
         send({ type: 'ping', clientTime: Date.now() });
-      }, i * 200);
+      }, i * 120);
     }
   }
 
@@ -705,11 +722,20 @@
         const now    = Date.now();
         const rtt    = now - msg.clientTime;
         const offset = msg.serverTime - (msg.clientTime + rtt / 2);
-        pingSamples.push(offset);
-        if (pingSamples.length >= 5) {
-          const sorted = [...pingSamples].sort((a, b) => a - b);
-          clockOffset  = sorted[Math.floor(sorted.length / 2)];
+        pingSamples.push({ rtt, offset });
+
+        if (pingSamples.length >= CLOCK_SAMPLES) {
+          // Lowest-RTT sample wins, not the median offset — see the same note in
+          // the extension's background.js. This matters far more on a phone than
+          // on a laptop: WiFi power-save can hold an uplink packet for hundreds of
+          // ms, and every sample then leans the same way, so a median inherits the
+          // full error. A wrong offset here is indistinguishable from real drift,
+          // so the player chases a target that is permanently wrong and re-seeks
+          // on every heartbeat.
+          const best  = pingSamples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
+          clockOffset = Math.round(best.offset);
           infoClock.textContent = `${clockOffset > 0 ? '+' : ''}${clockOffset}ms`;
+          console.log(`[Syncphony] Clock offset: ${clockOffset}ms (best RTT ${best.rtt}ms of ${pingSamples.length} samples)`);
         }
         break;
       }
@@ -749,6 +775,9 @@
     const elapsed     = (Date.now() - (t - clockOffset)) / 1000;
     const expectedPos = pos + (state === 'playing' ? elapsed : 0);
 
+    const transitioned = state !== lastState;
+    lastState = state;
+
     // ── Paused / buffering ──
     if (state === 'paused') {
       endNudge();
@@ -772,10 +801,24 @@
       return;
     }
 
+    // paused → playing: land on the right frame before starting, rather than
+    // resuming from wherever we were parked and nudging the gap out over seconds.
+    if (transitioned) {
+      endNudge();
+      hardSeek(expectedPos);
+      resyncUntil = Date.now() + RESYNC_WINDOW;
+      showSyncBar('synced', 'Starting…', formatTime(expectedPos));
+      return;
+    }
+
     const delta = expectedPos - estimatedYTTime();
     infoDrift.textContent = `${delta > 0 ? '+' : ''}${(delta * 1000).toFixed(0)}ms`;
 
-    if (Math.abs(delta) > DRIFT_NUDGE) {
+    // Snap hard briefly after a transition — a seek is inaudible when playback has
+    // only just begun, and it clears startup cost that nudging would take seconds to absorb.
+    const snapAt = Date.now() < resyncUntil ? DRIFT_SNAP : DRIFT_NUDGE;
+
+    if (Math.abs(delta) > snapAt) {
       console.log('[Syncphony] Hard seek, delta:', delta.toFixed(3));
       endNudge();
       hardSeek(expectedPos);

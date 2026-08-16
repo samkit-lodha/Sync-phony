@@ -75,12 +75,14 @@ function send(obj) {
 }
 
 // ─── Clock sync (NTP-style ping/pong) ───────────────────────────────────────
+const CLOCK_SAMPLES = 8;
+
 function syncClock() {
   pingPongSamples = [];
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < CLOCK_SAMPLES; i++) {
     setTimeout(() => {
       send({ type: 'ping', clientTime: Date.now() });
-    }, i * 200);
+    }, i * 120);
   }
 }
 
@@ -89,14 +91,20 @@ function handleMessage(msg) {
   switch (msg.type) {
 
     case 'pong': {
-      const now = Date.now();
-      const rtt = now - msg.clientTime;
+      const now    = Date.now();
+      const rtt    = now - msg.clientTime;
       const offset = msg.serverTime - (msg.clientTime + rtt / 2);
-      pingPongSamples.push(offset);
-      if (pingPongSamples.length >= 5) {
-        const sorted = [...pingPongSamples].sort((a, b) => a - b);
-        clockOffset = sorted[Math.floor(sorted.length / 2)];
-        console.log('[Syncphony] Clock offset:', clockOffset, 'ms');
+      pingPongSamples.push({ rtt, offset });
+
+      if (pingPongSamples.length >= CLOCK_SAMPLES) {
+        // Keep the LOWEST-RTT sample, not the median offset. That offset formula
+        // assumes the trip was symmetric; a packet held up in one direction only
+        // (WiFi contention, radio wake-up) skews the estimate by half its excess.
+        // Averaging can't undo that — the skew is one-directional, so every sample
+        // leans the same way. The least-delayed probe is the least-skewed one.
+        const best = pingPongSamples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
+        clockOffset = Math.round(best.offset);
+        console.log(`[Syncphony] Clock offset: ${clockOffset}ms (best RTT ${best.rtt}ms of ${pingPongSamples.length} samples)`);
       }
       break;
     }
@@ -158,7 +166,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           type:  'heartbeat',
           pos:   msg.pos,
           state: msg.state,
-          t:     Date.now() + clockOffset
+          // localT was taken alongside msg.pos in the content script; fall back to
+          // now if an older content script is still loaded in the tab.
+          t:     (msg.localT || Date.now()) + clockOffset
         });
       }
       break;
