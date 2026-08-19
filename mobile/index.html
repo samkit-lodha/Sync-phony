@@ -428,13 +428,10 @@
 
   // ── State ──
   let ws             = null;
-  let clockOffset    = 0;
   let watchdogTimer  = null;
-  let nudgeTimer     = null;
   let nudgeCheckTimer= null;
-  let nudgeRate      = null;  // rate we're currently nudging at, null = none
+  let nudgeRate      = null;  // rate we're currently trimming at, null = none
   let rateNudgeWorks = true;  // flipped false if the player refuses fractional rates
-  let lastSeekAt     = 0;
   let reconnectTimer = null;
   let clockSyncInterval = null;
   let playerReady    = false;
@@ -444,15 +441,76 @@
   let roomCode       = '';
 
   let lastState      = null;
-  let resyncUntil    = 0;
+  let lastBeat       = null;
+  let breachSince    = 0;     // when the error first left SYNC_TARGET
+  let lastResyncAt   = 0;
+  let lastSeekAt     = 0;
+  let seekSettleUntil = 0;
+  let lastDriftReport = 0;
+  let startSettleUntil = 0;
+
+  // Scheduled start
+  let starting        = false;
+  let startTimer      = null;
+  let startReadyTimer = null;
+  let startPollTimer  = null;
+  let startOnTime     = true;
+  let playLatency     = 250;  // iframe hop + mobile decoder spin-up, calibrated below
+  let seekObserved    = 300;  // ms from seekTo to the seek landing — measured too
 
   const WATCHDOG_TIMEOUT = 600;
-  const DRIFT_IGNORE     = 0.08;
-  const DRIFT_NUDGE      = 0.50;
-  const DRIFT_SNAP       = 0.12;   // tighter hard-seek threshold just after a transition
-  const RESYNC_WINDOW    = 1200;
-  const NUDGE_MAX_MS     = 1500;
-  const SEEK_COOLDOWN    = 1500;
+  // The lead cannot be a constant. A start is released only once the seek has
+  // landed, and sound only arrives playLatency after that — so if the lead is
+  // shorter than seek + playLatency, play() is necessarily called after the instant
+  // it was aiming at. The start is then structurally late, startOnTime goes false,
+  // and the latency estimator stops learning: it pins at the boundary and stays
+  // there however many starts follow. Size the lead from what this device actually
+  // costs, and keep a floor so a fast machine still pre-buffers something.
+  const MAX_START_LEAD   = 1100;   // ceiling — see the note in armStart
+  const MIN_START_LEAD   = 600;    // ms — floor, higher than the extension's: the
+                                   // iframe command hop is itself 100-250ms
+  const LEAD_MARGIN      = 150;    // ms of slack above the measured costs
+  const SEEK_LAND_TOL    = 0.25;   // how close counts as "the seek landed"
+
+  // ─── Sync tolerance ───────────────────────────────────────────────────────
+  // Mirrors extension/content.js. 30ms is the design bound — roughly where the ear
+  // stops fusing two sources into one and starts hearing a slap.
+  const SYNC_TARGET      = 0.030;  // engage correction beyond this
+  const SYNC_RELEASE     = 0.010;  // disengage below this — hysteresis
+  const MAX_TRIM         = 0.05;   // ±5% playback rate
+  const TRIM_HORIZON     = 1.5;    // seconds over which a given error is erased
+  // Held in time, not in a count of readings, so the heartbeat rate can change
+  // without silently changing how long the loop waits before it acts.
+  const BREACH_MS        = 200;    // before trimming — cheap and reversible
+  const BREACH_SEEK_MS   = 1500;   // before a seek — see SEEK_NO_TRIM_AT
+  const BREACH_RESYNC_MS = 2500;   // before a full resync — it costs real silence
+  const SEEK_AT          = 0.080;  // trim covers below this, when trimming works
+  // When the player refuses rate trims, a seek is the only tool left — but on an MSE
+  // player a seek refetches segments and discards buffer, so using it to chase a
+  // small error trades 40ms of drift for a real stall, and repeating it compounds
+  // into continuous rebuffering. Below this, being slightly out is the better of the
+  // two bad options; a phone with no rate control simply cannot hold 30ms without
+  // paying for it in stalls.
+  const SEEK_NO_TRIM_AT  = 0.150;
+  const IN_BUFFER_SEEK   = 120;    // ms a seek costs when the target is already loaded
+  const RESYNC_AT        = 0.300;  // beyond this a seek lands badly — reschedule
+  const SEEK_COOLDOWN    = 6000;
+  const RESYNC_COOLDOWN  = 8000;
+  const SEEK_SETTLE_PAD  = 150;
+  // How often this phone tells the host how it is doing. Only the host sees it, and
+  // one message every two seconds is nothing beside the heartbeat stream inbound.
+  const DRIFT_REPORT_MS  = 2000;
+  // Correction is held off for this long after a start so measureStartError can read
+  // the raw error. Without the hold the trim eats the very quantity the measurement
+  // exists to read, and playLatency converges to less than the truth, start after
+  // start — it never learns the latency it is there to cancel.
+  const START_MEASURE    = 1200;   // longer than the extension: the iframe hop is slower
+
+  // This device's play latency is a hardware property, not a session one.
+  try {
+    const saved = Number(localStorage.getItem('sp_playLatency'));
+    if (Number.isFinite(saved) && saved > 0) playLatency = saved;
+  } catch {}
 
   // ── Elements ──
   const statusPill     = document.getElementById('statusPill');
@@ -557,6 +615,7 @@
   document.getElementById('btnLeave').addEventListener('click', () => {
     disconnect();
     endNudge();
+    abortStart();
     showScreen('join');
     setStatus('', 'Offline');
     ytPlayer.src = '';
@@ -567,7 +626,10 @@
     ytTimeStamp   = 0;
     currentYTState = -1;
     lastState     = null;
-    resyncUntil   = 0;
+    lastBeat      = null;
+    breachSince   = 0;
+    lastResyncAt  = 0;
+    lastSeekAt    = 0;
     playerOverlay.classList.remove('hidden');
   });
 
@@ -575,10 +637,11 @@
   playerOverlay.addEventListener('click', () => {
     tapUnlocked = true;
     playerOverlay.classList.add('hidden');
-    // Playback is starting cold here, so allow hard snapping for a moment.
-    resyncUntil = Date.now() + RESYNC_WINDOW;
-    // Try to play immediately if we already have a heartbeat state
-    getIframePlayer()?.contentWindow?.postMessage(
+    // Playback is starting cold here. If the host is already mid-song, schedule the
+    // start properly rather than hitting play and correcting afterwards — the
+    // correction would pay the same cold-start cost all over again.
+    if (lastBeat && lastBeat.state === 'playing') armStart(lastBeat.pos, lastBeat.hostT0);
+    else getIframePlayer()?.contentWindow?.postMessage(
       JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
       '*'
     );
@@ -661,12 +724,20 @@
     ws.onopen = () => {
       console.log('[Syncphony] WS connected');
       clearTimeout(reconnectTimer);
-      ws.send(JSON.stringify({ type: 'join', room, role: 'peer' }));
-      syncClock();
+      ws.send(JSON.stringify({ type: 'join', room, role: 'peer', client: 'mobile' }));
+      // Drop the sample window but keep the applied offset: it stays usable while
+      // the new estimate is acquired, and then slews in rather than stepping.
+      clockSamples = [];
+      clockCommits = 0;
+      // The minimum RTT — the whole basis of the estimate — only falls as samples
+      // accumulate, so a single round is the worst floor the session will ever
+      // have. Fill the window in the first seconds rather than over the first
+      // minute; on a phone that first minute is the soundcheck.
+      CLOCK_ACQUIRE.forEach(d => setTimeout(syncClock, d));
       // Re-sync periodically. Phone clocks drift, and a session can run for an
       // entire performance — a single estimate taken at join time goes stale.
       clearInterval(clockSyncInterval);
-      clockSyncInterval = setInterval(syncClock, 30000);
+      clockSyncInterval = setInterval(syncClock, CLOCK_SYNC_INTERVAL);
     };
 
     ws.onmessage = ({ data }) => {
@@ -689,9 +760,20 @@
     };
   }
 
+  // The phone is the only party that can measure its own drift, so it is the only
+  // party that can report it. Without this a host counts phones but learns nothing
+  // about whether any of them are actually with it.
+  function reportDrift(ms, state) {
+    const now = Date.now();
+    if (now - lastDriftReport < DRIFT_REPORT_MS) return;
+    lastDriftReport = now;
+    send({ type: 'drift', ms, state });
+  }
+
   function disconnect() {
     clearTimeout(reconnectTimer);
     clearTimeout(watchdogTimer);
+    abortStart();
     clearInterval(clockSyncInterval);
     clockSyncInterval = null;
     if (ws) { ws.onclose = null; ws.close(); ws = null; }
@@ -702,16 +784,113 @@
   }
 
   // ── NTP clock sync ──
-  let pingSamples = [];
-  const CLOCK_SAMPLES = 8;
+  // The whole sync budget is spent here first. Every drift reading is measured
+  // against this offset, so an error of X ms in the estimate is an error of X ms in
+  // the audio that no amount of drift correction can see, let alone remove — the
+  // player converges confidently onto the wrong position. This matters far more on
+  // a phone than a laptop: WiFi power-save can hold an uplink packet for hundreds
+  // of ms. Kept identical to extension/background.js.
+  const CLOCK_SAMPLES       = 16;
+  const CLOCK_SPACING       = 80;
+  // Retained ACROSS rounds, not per round — the estimate is only as good as the
+  // least-delayed probe it ever saw, and that minimum keeps falling as the sample
+  // grows. On a phone, where power-save can hold a packet for hundreds of ms, a
+  // long baseline is the difference between a usable estimate and a useless one.
+  const CLOCK_WINDOW        = 96;
+  const CLOCK_MAX_AGE       = 120000;
+  const CLOCK_SETTLE        = 400;
+  const CLOCK_KEEP_FACTOR   = 1.5;
+  const CLOCK_SYNC_INTERVAL = 15000;
+  const OFFSET_STEP_MAX     = 250;
+  const OFFSET_SLEW_RATE    = 50;   // ms of correction applied per second
+  const OFFSET_DEADBAND     = 3;    // floor under the "is this change real?" test
+  const CLOCK_ACQUIRE       = [0, 2500, 5000];   // extra rounds on connect
+
+  let clockSamples = [];
+  let clockReady   = false;
+  let clockCommits = 0;
+  let clockRtt     = 0;
+  let offsetTarget = 0;
+  let slewFrom     = 0;
+  let slewStart    = 0;
+  let slewDuration = 0;
 
   function syncClock() {
-    pingSamples = [];
     for (let i = 0; i < CLOCK_SAMPLES; i++) {
-      setTimeout(() => {
-        send({ type: 'ping', clientTime: Date.now() });
-      }, i * 120);
+      setTimeout(() => send({ type: 'ping', clientTime: Date.now() }), i * CLOCK_SPACING);
     }
+    setTimeout(commitClock, CLOCK_SAMPLES * CLOCK_SPACING + CLOCK_SETTLE);
+  }
+
+  // Rounds are committed as a whole. Applying per pong would chase an estimate that
+  // is still moving, and would restart a slew that then never completes.
+  function commitClock() {
+    const est = estimateOffset();
+    if (!est) return;
+    const how = applyOffset(est.offset, est.uncertainty);
+    clockRtt  = est.rtt;
+    clockCommits++;
+    infoClock.textContent = `${est.offset > 0 ? '+' : ''}${est.offset}ms ±${est.uncertainty}`;
+    if (how !== 'hold') {
+      console.log(`[Syncphony] Clock offset ${est.offset}ms ±${est.uncertainty}ms (${how}, best RTT ${est.rtt}ms, ${est.n}/${clockSamples.length} samples)`);
+    }
+  }
+
+  // Applied offset, interpolated while a correction eases in. Read it at the moment
+  // of use, never cache it.
+  function clockOffsetNow() {
+    if (!slewDuration) return offsetTarget;
+    const k = Math.min(1, (Date.now() - slewStart) / slewDuration);
+    if (k >= 1) { slewDuration = 0; return offsetTarget; }
+    return Math.round(slewFrom + (offsetTarget - slewFrom) * k);
+  }
+
+  function recordSample(rtt, offset) {
+    clockSamples.push({ rtt, offset, at: Date.now() });
+    const cutoff = Date.now() - CLOCK_MAX_AGE;
+    clockSamples = clockSamples.filter(x => x.at >= cutoff);
+    if (clockSamples.length > CLOCK_WINDOW) clockSamples = clockSamples.slice(-CLOCK_WINDOW);
+  }
+
+  // The offset formula assumes a symmetric round trip. It never is: WiFi delays a
+  // packet in one direction only and half that excess lands in the estimate. The
+  // skew is one-directional, so averaging every sample inherits it rather than
+  // cancelling it — which is why a median over all samples was wrong. Gate on RTT
+  // first, then average what survives: the gate drops the biased samples, the
+  // average drops the jitter a single lowest-RTT pick would carry at full variance.
+  function estimateOffset() {
+    if (!clockSamples.length) return null;
+    const bestRtt = clockSamples.reduce((m, x) => (x.rtt < m ? x.rtt : m), Infinity);
+    const kept    = clockSamples.filter(x => x.rtt <= bestRtt * CLOCK_KEEP_FACTOR);
+    const mean    = kept.reduce((sum, x) => sum + x.offset, 0) / kept.length;
+    // Nothing can tell a symmetric trip from a skewed one, so half the best RTT is
+    // the honest bound on how wrong this could be.
+    return { offset: Math.round(mean), rtt: bestRtt, uncertainty: Math.round(bestRtt / 2), n: kept.length };
+  }
+
+  // A new estimate must not be slammed into place: expectedPos is computed from the
+  // offset, so stepping it moves the target under the control loop and provokes a
+  // correction that answers a measurement change, not real drift. Ease it in, and
+  // reserve the jump for a clock that genuinely moved.
+  function applyOffset(next, uncertainty = 0) {
+    const current = clockOffsetNow();
+    const delta   = next - current;
+    if (!clockReady || Math.abs(delta) > OFFSET_STEP_MAX) {
+      offsetTarget = slewFrom = next;
+      slewDuration = 0;
+      clockReady   = true;
+      return 'step';
+    }
+    // A change no bigger than the estimate's own uncertainty is not evidence of
+    // anything. Applying it injects measurement noise into playback as real motion:
+    // the listener is pulled off a position it was holding correctly, and the drift
+    // loop then spends seconds trimming a move that nothing in the room made.
+    if (Math.abs(delta) <= Math.max(OFFSET_DEADBAND, uncertainty)) return 'hold';
+    slewFrom     = current;
+    offsetTarget = next;
+    slewStart    = Date.now();
+    slewDuration = Math.min(8000, Math.max(400, Math.abs(delta) / OFFSET_SLEW_RATE * 1000));
+    return 'slew';
   }
 
   // ── Message handler ──
@@ -719,24 +898,9 @@
     switch (msg.type) {
 
       case 'pong': {
-        const now    = Date.now();
-        const rtt    = now - msg.clientTime;
+        const rtt    = Date.now() - msg.clientTime;
         const offset = msg.serverTime - (msg.clientTime + rtt / 2);
-        pingSamples.push({ rtt, offset });
-
-        if (pingSamples.length >= CLOCK_SAMPLES) {
-          // Lowest-RTT sample wins, not the median offset — see the same note in
-          // the extension's background.js. This matters far more on a phone than
-          // on a laptop: WiFi power-save can hold an uplink packet for hundreds of
-          // ms, and every sample then leans the same way, so a median inherits the
-          // full error. A wrong offset here is indistinguishable from real drift,
-          // so the player chases a target that is permanently wrong and re-seeks
-          // on every heartbeat.
-          const best  = pingSamples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
-          clockOffset = Math.round(best.offset);
-          infoClock.textContent = `${clockOffset > 0 ? '+' : ''}${clockOffset}ms`;
-          console.log(`[Syncphony] Clock offset: ${clockOffset}ms (best RTT ${best.rtt}ms of ${pingSamples.length} samples)`);
-        }
+        recordSample(rtt, offset);
         break;
       }
 
@@ -766,31 +930,56 @@
     clearTimeout(watchdogTimer);
     watchdogTimer = setTimeout(() => {
       console.log('[Syncphony] Watchdog fired — pausing');
+      abortStart();
       endNudge();
       ytCommand('pauseVideo');
       showSyncBar('paused', 'Host disconnected', '');
     }, WATCHDOG_TIMEOUT);
 
+    // `t` is server time. Subtracting our offset puts it on this device's clock, so
+    // hostT0 is the local instant that `pos` describes.
     const { pos, state, t } = msg;
-    const elapsed     = (Date.now() - (t - clockOffset)) / 1000;
-    const expectedPos = pos + (state === 'playing' ? elapsed : 0);
+    const hostT0      = t - clockOffsetNow();
+    const expectedPos = pos + (state === 'playing' ? (Date.now() - hostT0) / 1000 : 0);
+
+    lastBeat = { pos, state, hostT0 };
+
+    if (clockCommits < 2) {
+      // Starting playback against a clock estimate that has not settled is the one
+      // error the drift loop cannot talk its way out of: it lands accurately on a
+      // target that is simply wrong, and then holds there, reporting no drift. One
+      // round is the worst estimate the session will ever have, so wait for a
+      // second. The host is usually still talking to the room anyway.
+      abortStart(); endNudge();
+      ytCommand('pauseVideo');
+      lastState = null;   // first beat after it settles reads as a fresh transition
+      showSyncBar('waiting', 'Syncing clock…', '');
+      reportDrift(null, 'syncing');
+      return;
+    }
 
     const transitioned = state !== lastState;
     lastState = state;
 
     // ── Paused / buffering ──
     if (state === 'paused') {
-      endNudge();
+      abortStart(); endNudge(); breachSince = seekSettleUntil = 0;
       ytCommand('pauseVideo');
-      ytCommand('seekTo', [pos, true]);
+      // Only if we are actually somewhere else. This runs on every heartbeat, and
+      // each seekTo is a real command through the iframe API — unguarded, a paused
+      // host means ~10 seeks a second, which on an MSE player is continuous
+      // rebuffering rather than a paused video.
+      if (Math.abs(estimatedYTTime() - pos) > 0.05) ytCommand('seekTo', [pos, true]);
       showSyncBar('paused', 'Host paused', formatTime(pos));
+      reportDrift(null, 'paused');
       return;
     }
 
     if (state === 'buffering') {
-      endNudge();
+      abortStart(); endNudge(); breachSince = seekSettleUntil = 0;
       ytCommand('pauseVideo');
       showSyncBar('buffering', 'Host is buffering…', '');
+      reportDrift(null, 'buffering');
       return;
     }
 
@@ -798,84 +987,202 @@
     if (!tapUnlocked) {
       // User hasn't tapped yet — show prompt
       showSyncBar('waiting', 'Tap the video to start audio', formatTime(expectedPos));
+      reportDrift(null, 'awaiting tap');
       return;
     }
 
-    // paused → playing: land on the right frame before starting, rather than
-    // resuming from wherever we were parked and nudging the gap out over seconds.
+    // paused → playing is a SCHEDULING problem, not a drift problem, and the two
+    // need opposite treatment. Seeking to the live position and calling play()
+    // races the decoder, and on a phone behind the iframe API that race is worse:
+    // the command itself takes 100-250ms to land. Aim slightly ahead, buffer there
+    // while paused, and release at the moment the host arrives.
     if (transitioned) {
-      endNudge();
-      hardSeek(expectedPos);
-      resyncUntil = Date.now() + RESYNC_WINDOW;
+      endNudge(); breachSince = seekSettleUntil = 0;
+      armStart(pos, hostT0);
       showSyncBar('synced', 'Starting…', formatTime(expectedPos));
+      reportDrift(null, 'starting');
       return;
     }
 
-    const delta = expectedPos - estimatedYTTime();
-    infoDrift.textContent = `${delta > 0 ? '+' : ''}${(delta * 1000).toFixed(0)}ms`;
+    if (starting) { reportDrift(null, 'starting'); return; }   // don't fight a scheduled start
 
-    // Snap hard briefly after a transition — a seek is inaudible when playback has
-    // only just begun, and it clears startup cost that nudging would take seconds to absorb.
-    const snapAt = Date.now() < resyncUntil ? DRIFT_SNAP : DRIFT_NUDGE;
+    const err = expectedPos - estimatedYTTime();   // positive = we are behind
+    const mag = Math.abs(err);
+    infoDrift.textContent = `${err > 0 ? '+' : ''}${(err * 1000).toFixed(0)}ms`;
+    infoDrift.style.color = mag <= SYNC_TARGET ? '#22c55e' : mag <= 0.08 ? '#f59e0b' : '#ef4444';
+    reportDrift(err * 1000, 'playing');
 
-    if (Math.abs(delta) > snapAt) {
-      console.log('[Syncphony] Hard seek, delta:', delta.toFixed(3));
-      endNudge();
-      hardSeek(expectedPos);
-      showSyncBar('synced', 'Resynced', formatTime(expectedPos));
+    if (Date.now() < startSettleUntil) return;   // let the start error stand to be measured
+    if (Date.now() < seekSettleUntil)  return;   // a seek is still landing
 
-    } else if (Math.abs(delta) > DRIFT_IGNORE) {
-      // Nudge the playback rate rather than seeking. Heartbeats arrive 4x/sec, so
-      // seeking here means seeking 4x/sec for as long as the drift lasts — audible
-      // as a stutter. A ±8% rate change held for a second or so is not.
-      if (rateNudgeWorks) {
-        startNudge(delta > 0 ? 1.08 : 0.92);
-        showSyncBar('synced', 'Nudging into sync', formatTime(expectedPos));
-      } else if (Date.now() - lastSeekAt > SEEK_COOLDOWN) {
-        hardSeek(expectedPos);   // rate nudging unavailable — seek, but sparingly
-        showSyncBar('synced', 'Resynced', formatTime(expectedPos));
+    // One reading is not evidence — infoDelivery is coarse and a single late
+    // heartbeat looks exactly like drift.
+    if (mag > SYNC_TARGET) { if (!breachSince) breachSince = Date.now(); }
+    else breachSince = 0;
+    const heldFor = breachSince ? Date.now() - breachSince : 0;
+
+    // ── Tier 3: too far gone for a seek to land well — reschedule the start ──
+    if (mag > RESYNC_AT && heldFor >= BREACH_RESYNC_MS &&
+        Date.now() - lastResyncAt > RESYNC_COOLDOWN) {
+      console.log('[Syncphony] Scheduled resync, error:', err.toFixed(3));
+      lastResyncAt = Date.now();
+      breachSince  = 0;
+      countCorrection();
+      armStart(pos, hostT0);
+      showSyncBar('synced', 'Resyncing…', formatTime(expectedPos));
+      return;
+    }
+
+    // ── Tier 1: rate trim, when the player actually honours it ──
+    if (rateNudgeWorks) {
+      // Proportional, recomputed every heartbeat, decaying to 1.0 as the error
+      // closes. The old fixed ±8%-for-1.5s was bang-bang: ~120ms of authority per
+      // burst fired open-loop at 80ms, so it overshot and then hunted.
+      if (nudgeRate !== null ? mag > SYNC_RELEASE : heldFor >= BREACH_MS) {
+        startNudge(1 + Math.max(-MAX_TRIM, Math.min(MAX_TRIM, err / TRIM_HORIZON)));
+      } else if (nudgeRate !== null) {
+        endNudge();
       }
 
-    } else {
-      endNudge();
-      showSyncBar('synced', 'In sync ✓', formatTime(expectedPos));
+    // ── Tier 2: no fine rate control — one seek, aimed ahead ──
+    // The iframe API quantises setPlaybackRate to getAvailablePlaybackRates(),
+    // where the smallest step up is 1.25 — 25%, eight times what a 30ms error
+    // needs. So the trim simply is not available on most videos, and a seek is the
+    // only instrument left that acts quickly.
+    //
+    // Aim at where the host will be once the seek has LANDED, not where it is now:
+    // a seek rebuffers, so seeking to the live position arrives exactly that far
+    // behind again. That, not the threshold, is why correcting by seeking used to
+    // stutter without ever converging. Rate-limited and gated on a sustained
+    // breach, because each one is an audible skip — and since real drift is only
+    // 1-3ms per minute, one correction then holds for a long time.
+    } else if (mag > SEEK_NO_TRIM_AT && heldFor >= BREACH_SEEK_MS &&
+               Date.now() - lastSeekAt > SEEK_COOLDOWN) {
+      console.log('[Syncphony] Micro-seek, error:', err.toFixed(3));
+      lastSeekAt      = Date.now();
+      breachSince     = 0;
+      seekSettleUntil = Date.now() + IN_BUFFER_SEEK + SEEK_SETTLE_PAD;
+      countCorrection();
+      // Aim ahead by what a nearby seek costs, NOT by seekObserved: that is measured
+      // from the start scheduler, which seeks into unbuffered territory on purpose
+      // and so measures a cold seek. Using it here aimed hundreds of ms past the
+      // host, landing outside the buffer every time and stalling.
+      ytCommand('seekTo', [expectedPos + IN_BUFFER_SEEK / 1000, true]);
+      showSyncBar('synced', 'Resynced', formatTime(expectedPos));
+      return;
     }
+
+    const inSpec = mag <= SYNC_TARGET;
+    showSyncBar(inSpec ? 'synced' : 'waiting',
+                inSpec ? 'In sync ✓' : (nudgeRate !== null ? 'Trimming into sync' : 'Drifting…'),
+                formatTime(expectedPos));
 
     // Ensure playing
     if (currentYTState !== 1) ytCommand('playVideo');
   }
 
-  function hardSeek(pos) {
-    ytCommand('seekTo', [pos, true]);
-    ytCommand('playVideo');
-    lastSeekAt = Date.now();
-    countCorrection();
+  // ─── Scheduled start ──────────────────────────────────────────────────────
+  // Pre-buffer at a point in the near future, then release at the moment the host
+  // arrives there. Starting from a seeked, ready, paused player is far quicker and
+  // far more repeatable than seeking and playing in one go from cold.
+  function armStart(pos, hostT0) {
+    abortStart();
+    if (!tapUnlocked) return;      // can't drive the player until the user taps
+    starting = true;
+
+    // Bounded, and deliberately NOT fed by seekObserved. The start seeks AHEAD into
+    // territory that is not buffered yet, so the further ahead it aims, the longer
+    // that seek takes — feeding that back into the lead makes every start aim
+    // further than the last, and slower still. On MSE, where seek cost grows with
+    // distance, that loop runs away and every start rebuffers worse than the last.
+    // playLatency is bounded and independent of seek distance, so it is safe.
+    const lead      = Math.min(MAX_START_LEAD,
+                               Math.max(MIN_START_LEAD, playLatency + LEAD_MARGIN));
+    const targetPos = pos + (Date.now() - hostT0) / 1000 + lead / 1000;
+    // Wall-clock instant the host itself reaches targetPos, pulled forward by how
+    // long this device takes to turn playVideo into audible sound.
+    const startAt   = hostT0 + (targetPos - pos) * 1000 - playLatency;
+
+    ytCommand('pauseVideo');
+    ytCommand('seekTo', [targetPos, true]);
+    const seekIssuedAt = Date.now();
+
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      clearInterval(startPollTimer);
+      clearTimeout(startReadyTimer);
+      // Still measured, but only to size settle windows — never the next seek.
+      seekObserved = Math.min(2500, seekObserved * 0.5 + (Date.now() - seekIssuedAt) * 0.5);
+
+      const wait  = startAt - Date.now();
+      startOnTime = wait > 0;   // if buffering overran we started late — see measureStartError
+      startTimer  = setTimeout(() => {
+        ytCommand('playVideo');
+        starting = false;
+        startSettleUntil = Date.now() + START_MEASURE;
+        setTimeout(measureStartError, START_MEASURE);
+      }, Math.max(0, wait));
+    };
+
+    // There is no 'seeked' event through the iframe API — infoDelivery is all we
+    // get. Only trust a report generated after the seek was issued: an earlier one
+    // still describes the position we just left, so an unbuffered target would look
+    // ready and we would release into a stall.
+    startPollTimer = setInterval(() => {
+      if (ytTimeStamp > seekIssuedAt && Math.abs(currentYTTime - targetPos) < SEEK_LAND_TOL) release();
+    }, 30);
+    // Never hang if the report never lands. Scales with the lead: a device whose
+    // seeks genuinely take that long would otherwise get a premature release every
+    // time, which both starts late and feeds a fictitious seek time into the lead.
+    startReadyTimer = setTimeout(release, Math.max(1500, lead));
+  }
+
+  function abortStart() {
+    clearTimeout(startTimer);
+    clearTimeout(startReadyTimer);
+    clearInterval(startPollTimer);
+    starting = false;
+  }
+
+  // Whatever error survives a start IS this device's real play latency — it varies
+  // with hardware, browser and how warm the buffer was. Measure it once per start
+  // and feed most of it back, so each start lands closer than the last.
+  function measureStartError() {
+    if (!lastBeat || lastBeat.state !== 'playing' || currentYTState !== 1) return;
+    if (!startOnTime) return;        // buffering overran; says nothing about latency
+
+    const expected = lastBeat.pos + (Date.now() - lastBeat.hostT0) / 1000;
+    const errMs    = (expected - estimatedYTTime()) * 1000;   // positive = we are behind
+    if (Math.abs(errMs) > 2000) return;                       // a seek intervened; ignore
+
+    playLatency = Math.max(0, Math.min(1200, playLatency + errMs * 0.6));
+    try { localStorage.setItem('sp_playLatency', String(Math.round(playLatency))); } catch {}
+    console.log(`[Syncphony] start error ${errMs.toFixed(0)}ms → playLatency now ${playLatency.toFixed(0)}ms`);
   }
 
   function startNudge(rate) {
-    if (nudgeRate === rate) return;   // already leaning this way, let it work
+    if (nudgeRate !== null && Math.abs(nudgeRate - rate) < 0.002) return;
+    const first = nudgeRate === null;
     nudgeRate = rate;
     ytCommand('setPlaybackRate', [rate]);
-    countCorrection();
+    if (first) countCorrection();
 
-    // YouTube quantises playback rate on some videos and will silently ignore a
-    // request it doesn't support. If ours hasn't taken effect within a second,
-    // stop trying and fall back to cooldown-limited seeks for the rest of the session.
+    // YouTube quantises playback rate on most videos and will silently ignore a
+    // request it doesn't support. If ours hasn't taken effect within a second, stop
+    // trying and fall back to scheduled resyncs for the rest of the session.
     clearTimeout(nudgeCheckTimer);
     nudgeCheckTimer = setTimeout(() => {
       if (nudgeRate !== null && Math.abs(currentYTRate - nudgeRate) > 0.01) {
-        console.warn('[Syncphony] Player ignored setPlaybackRate — falling back to seeks');
+        console.warn('[Syncphony] Player ignored setPlaybackRate — falling back to scheduled resyncs');
         rateNudgeWorks = false;
         endNudge();
       }
     }, 1000);
-
-    clearTimeout(nudgeTimer);
-    nudgeTimer = setTimeout(endNudge, NUDGE_MAX_MS);
   }
 
   function endNudge() {
-    clearTimeout(nudgeTimer);
     clearTimeout(nudgeCheckTimer);
     if (nudgeRate === null) return;
     nudgeRate = null;

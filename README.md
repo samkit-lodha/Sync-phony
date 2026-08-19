@@ -10,7 +10,8 @@
 - **Laptop listeners** install the Chrome extension, join your room, their video auto-syncs
 - **Phone/tablet listeners** open `http://<your-ip>:3000` in any mobile browser — no install needed
 - If your video buffers or pauses — everyone pauses too, automatically
-- Clock sync + drift correction keeps everyone within ~30ms
+- Clock sync + drift correction holds everyone within 30ms of the host
+- The host's popup shows the whole room's sync health, listener by listener
 
 ---
 
@@ -72,16 +73,88 @@ Enter the same server URL, room code, and the YouTube video URL. Tap **Join Sess
 
 | Scenario | What happens |
 |---|---|
-| Host plays | All devices play simultaneously |
+| Host plays | Listeners schedule a start and join in sync |
 | Host pauses | All devices pause immediately |
 | Host buffers | All devices pause and wait |
-| Host seeks | All devices jump to same position |
+| Host seeks | All devices resync, back within 30ms in ~1s |
 | Host disconnects | All devices pause within 600ms |
-| Peer drifts < 80ms | Ignored (imperceptible to ears) |
-| Peer drifts 80ms–500ms | Playback rate nudged ±8% |
-| Peer drifts > 500ms | Hard seek to correct position |
+| Peer drifts < 30ms | In spec — nothing done |
+| Peer drifts 30–80ms | Playback rate trimmed proportionally, up to ±5% (inaudible) |
+| Peer drifts 80–300ms | One micro-seek, aimed ahead, then trimmed clean |
+| Peer drifts > 300ms | Scheduled resync — pre-buffer and release on time |
+| Clock not yet settled | Playback held, badge shows `syncing…` |
+
+Heartbeats run at 100ms, so nothing goes unnoticed for longer than that plus a
+200ms confirmation window. Each tier exists because the one below it is too slow for
+the error it would be handed: the trim ceiling is ±5%, i.e. 50ms of correction per
+second, so a 150ms error would take three seconds to walk off — long enough to be
+plainly audible as a slapback. One seek clears it in a third of a second at the cost
+of a single skip.
+
+The seek aims at where the host **will be once the seek has landed**, not where it
+is now. A seek rebuffers, so seeking to the live position arrives exactly that far
+behind again — that, rather than the threshold, is why correcting by seeking used to
+stutter without ever converging.
+
+**Why 30ms**: roughly where the ear stops fusing two sources into one and starts
+hearing a slap. Three things hold it, and all three are necessary:
+
+1. **The clock estimate has to be good to a few ms.** It converts the host's
+   timestamp onto the listener's clock, so an error of X ms in the estimate is an
+   error of X ms in the audio that drift correction cannot see, let alone remove —
+   the listener lands accurately on a target that is simply wrong, and the on-screen
+   drift reading says everything is fine. Probes are gated on round-trip time and
+   averaged, kept across rounds rather than per round, and a new estimate is eased
+   in rather than stepped. Playback is held until it has settled.
+2. **Starting is scheduled, not corrected.** A listener pre-buffers slightly ahead
+   while paused and releases at the instant the host arrives there. The lead is
+   sized from the device's own measured seek and play-out latency — a fixed lead
+   shorter than those costs makes every start structurally late. The residual after
+   each start is measured and fed back, so the estimate converges within ~3 starts
+   and persists across reloads.
+3. **Drift is trimmed, not seeked.** Rate is proportional to the error and
+   recomputed on every heartbeat, so the loop settles instead of hunting. Pitch is
+   preserved. Seeking 4x/second — what a fixed threshold does — is audible as a
+   stutter; a small rate change is not.
 
 ---
+
+## Seeing the whole room
+
+Every listener can measure its own drift, but only its own — so on its own that
+tells a performer nothing. A phone sitting 200ms out and quietly resyncing looks
+exactly like a healthy one from every other screen in the system, and the listener
+count says three either way.
+
+Listeners therefore report their drift upstream once every two seconds. The server
+aggregates per room and sends the result **to that room's host only**, which the
+popup renders:
+
+```
+  2 of 3 in sync                 worst +97ms
+  L2   💻 playing                       0ms
+  L3   📱 playing                     -16ms
+  L4   💻 playing                     +97ms
+```
+
+Green when every playing listener is inside 30ms, amber or red otherwise. It is the
+number worth checking before you start playing.
+
+Two deliberate choices in the aggregation:
+
+- **Only listeners actually playing count toward the verdict.** One that is paused,
+  still settling its clock, or waiting for a tap is not out of spec — it is not yet
+  in the race. Folding those in would show "0 of 3 in sync" every time the host
+  pauses, and an indicator that cries wolf gets ignored.
+- **Reports go to the host and nowhere else.** Fanning them out to every listener
+  would turn one report into N² traffic and tell listeners something they cannot
+  act on anyway.
+
+One honest limit: a listener reports the drift it can *measure*, through its own
+clock offset. If that offset is wrong the row reads healthy while the audio is not —
+the same blind spot described above, now visible one level up. The `±` uncertainty
+beside the clock offset is the thing to watch, and `simulate-listener.js` is what
+measures it against ground truth.
 
 ## Project structure
 
@@ -100,8 +173,11 @@ syncphony/
 │   └── index.html          Mobile web app (phone users, no install)
 ├── server/
 │   ├── index.js            Node.js WebSocket + HTTP server
+│   ├── clock-sync.js       Clock estimator (reference implementation)
 │   ├── package.json
-│   └── test.js             Automated test suite
+│   ├── test.js             Automated server test suite
+│   ├── simulate-host.js    Fake host — drive the sync path from one machine
+│   └── simulate-listener.js  Fake listener — measure accuracy vs ground truth
 └── README.md
 ```
 
@@ -116,6 +192,74 @@ cd server && node index.js
 # Terminal 2
 cd server && npm test
 ```
+
+## Verifying sync accuracy
+
+The server suite covers the protocol. It says nothing about whether listeners are
+actually in sync — and in a real session you cannot tell, because a listener can
+only report the error it can *see*, measured through its own clock offset. If that
+offset is wrong the drift readout says `+4ms` while the audio is a quarter-second
+late, and nothing on screen can tell you.
+
+`simulate-listener.js` closes that gap. Host, server and listener share one machine
+and therefore one true clock, so the true error is knowable, and the clock-estimate
+error falls out as the difference between what the listener believes and what is
+actually true.
+
+`simulate-host.js` prints the same room report the popup renders, so the whole path
+can be watched without loading the extension.
+
+```bash
+cd server
+node index.js                                    # terminal 1
+node simulate-host.js --auto --room verify       # terminal 2
+node simulate-listener.js --room verify --n 3 \
+     --jitter 400 --latency 300 --drift 50 --duration 90   # terminal 3
+```
+
+That models three listeners on a bad radio: 400ms of one-directional network
+jitter, a device taking 300ms to turn play into sound, and a media clock 50ppm off.
+Measured on that setup:
+
+| | p50 | p95 | max | within 30ms |
+|---|---|---|---|---|
+| Calibrated device | 2–4ms | 5–10ms | 10ms | **100%** |
+| First session (uncalibrated) | 2–5ms | ~50ms | ~150ms | ~92% |
+
+The first-session row is the play-latency estimate learning a device it has never
+seen. It converges in about three starts and is then persisted, so only the very
+first performance on a given device pays it.
+
+**Recovery speed.** `--stall <ms>` freezes a listener's player for a known interval,
+injecting a step lag so detection and clearing can be timed directly rather than
+waited for:
+
+```bash
+node simulate-host.js --play --room clean          # steady reference, no transitions
+node simulate-listener.js --room clean --n 3 --jitter 200 --latency 300 \
+     --drift 50 --stall 150 --preseed --duration 80
+```
+
+| Disturbance | Back within 30ms |
+|---|---|
+| 150ms stall, steady playback | **~370ms** |
+| Host seek | ~800ms |
+| 150ms stall landing inside a start | up to ~2.5s (see below) |
+
+The last row is a compound case: the loop is deliberately deaf for 700ms after a
+start so it can measure that start's error, and a hiccup arriving inside that window
+is not seen until it closes. Correction then degrades to the trim rather than
+stopping, so it recovers — just slowly. Worth knowing rather than hiding.
+
+Useful flags: `--estimator median|best1|gated` swaps in the clock estimators this
+replaced (`median` scores 0% within 30ms under the same jitter — that is the bug the
+RTT gate exists to fix), `--preseed` starts with the play latency already known,
+`--trace` prints the worst excursions with their timing context, and `--host-skew`
+keeps ground truth honest when the host is run with `--skew`.
+
+Limits found by sweeping: the bound holds to ~800ms of one-directional jitter and
+degrades gracefully beyond it (p50 31ms at 1500ms). Media-clock drift up to 300ppm
+is absorbed without trouble.
 
 ---
 
@@ -139,5 +283,14 @@ Test `http://192.168.29.105:3000/health` on the phone browser. If it fails, chec
 **Audio doesn't start on phone**
 You must tap the video overlay first — this is a browser autoplay restriction, the tap unlocks it.
 
-**Clock offset shows "syncing…"**
-Wait 2–3 seconds after connecting for the NTP handshake to complete.
+**Clock offset shows "syncing…" or playback is held**
+Expected for the first few seconds after connecting. Playback is deliberately held
+until the clock estimate has settled — starting against an unsettled estimate lands
+accurately on the wrong position, which is worse than waiting. It clears once two
+sampling rounds have completed.
+
+**Drift readout looks fine but the audio is obviously late**
+That combination means the clock offset is wrong rather than the playback: the
+listener is tracking a target that is itself displaced. Check the `±` figure beside
+the offset in the popup — a large uncertainty means the network is too jittery for a
+confident estimate. `simulate-listener.js` measures this directly; see above.

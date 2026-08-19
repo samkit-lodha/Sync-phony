@@ -12,6 +12,15 @@ const PORT = process.env.PORT || 3000;
 
 const rooms = new Map();
 
+// ─── Room sync reporting ──────────────────────────────────────────────────────
+// Listeners each know their own drift, but until they say so nobody knows the
+// room's — and the room's is the number a performer actually needs before starting.
+// Peers report upstream; the server aggregates and tells the admin only.
+const SYNC_TARGET_MS = 30;      // the bound the whole system is built around
+const REPORT_FLUSH_MS = 1000;   // aggregate and send at most this often, per room
+const REPORT_STALE_MS = 6000;   // a report older than this describes nothing current
+let nextClientId = 1;
+
 // ─── HTTP server ──────────────────────────────────────────────────────────────
 const http = createServer((req, res) => {
 
@@ -46,7 +55,7 @@ wss.on('connection', (ws, req) => {
   const ip = req.socket.remoteAddress;
   console.log(`[+] Client connected from ${ip}`);
 
-  ws.meta    = { room: null, role: null };
+  ws.meta    = { room: null, role: null, id: 'L' + nextClientId++, client: null, drift: null };
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
 
@@ -77,9 +86,10 @@ function handleMessage(ws, msg) {
     case 'join': {
       const { room, role } = msg;
       if (!room || !role) return;
+      if (typeof msg.client === 'string') ws.meta.client = msg.client.slice(0, 16);
       removeFromRoom(ws);
 
-      if (!rooms.has(room)) rooms.set(room, { admin: null, peers: new Set() });
+      if (!rooms.has(room)) rooms.set(room, { admin: null, peers: new Set(), dirty: false });
       const r = rooms.get(room);
 
       if (role === 'admin') {
@@ -95,9 +105,28 @@ function handleMessage(ws, msg) {
       ws.meta.room = room;
       ws.meta.role = role;
 
-      send(ws, { type: 'room_joined', room, role, peerCount: r.peers.size });
+      send(ws, { type: 'room_joined', room, role, peerCount: r.peers.size, id: ws.meta.id });
       broadcastPeerCount(room);
+      r.dirty = true;
       console.log(`[*] Room "${room}" — admin: ${!!r.admin}, peers: ${r.peers.size}`);
+      break;
+    }
+
+    // A listener telling us how far off it is. Cheap: one message every ~2s per
+    // listener, and it never goes anywhere except to that room's admin.
+    case 'drift': {
+      if (ws.meta.role !== 'peer' || !ws.meta.room) return;
+      const room = rooms.get(ws.meta.room);
+      if (!room) return;
+      const ms = Number(msg.ms);
+      ws.meta.drift = {
+        // Clamp rather than trust: a wrong client should skew one row, not the
+        // whole room's verdict.
+        ms:    Number.isFinite(ms) ? Math.max(-600000, Math.min(600000, Math.round(ms))) : null,
+        state: typeof msg.state === 'string' ? msg.state.slice(0, 16) : 'unknown',
+        at:    Date.now(),
+      };
+      room.dirty = true;
       break;
     }
 
@@ -131,6 +160,7 @@ function removeFromRoom(ws) {
   } else {
     room.peers.delete(ws);
   }
+  room.dirty = true;
 
   if (!room.admin && room.peers.size === 0) {
     rooms.delete(roomCode);
@@ -140,6 +170,53 @@ function removeFromRoom(ws) {
 
   broadcastPeerCount(roomCode);
 }
+
+// Only listeners that are actually playing and reporting freshly count toward the
+// verdict. A paused listener, one still settling its clock, or one whose reports
+// have gone stale is not "out of spec" — it is not yet in the race, and folding it
+// into the worst-case reading would make the indicator cry wolf.
+function sendRoomSync(roomCode) {
+  const room = rooms.get(roomCode);
+  if (!room || !room.admin || room.admin.readyState !== 1) return;
+
+  const now       = Date.now();
+  const listeners = [];
+  room.peers.forEach(peer => {
+    const d = peer.meta.drift;
+    listeners.push({
+      id:     peer.meta.id,
+      client: peer.meta.client,
+      ms:     d ? d.ms : null,
+      state:  d ? d.state : 'joining',
+      stale:  d ? (now - d.at) > REPORT_STALE_MS : true,
+    });
+  });
+
+  const live  = listeners.filter(l => !l.stale && l.state === 'playing' && l.ms !== null);
+  const worst = live.length
+    ? live.reduce((m, l) => (Math.abs(l.ms) > Math.abs(m) ? l.ms : m), 0)
+    : null;
+
+  send(room.admin, {
+    type:      'room_sync',
+    listeners,
+    total:     listeners.length,
+    live:      live.length,
+    inSpec:    live.filter(l => Math.abs(l.ms) <= SYNC_TARGET_MS).length,
+    worst,
+    targetMs:  SYNC_TARGET_MS,
+  });
+}
+
+// One timer for every room rather than one per listener report: N listeners each
+// reporting would otherwise fan out into N sends to the admin.
+const reportFlush = setInterval(() => {
+  rooms.forEach((room, code) => {
+    if (!room.dirty) return;
+    room.dirty = false;
+    sendRoomSync(code);
+  });
+}, REPORT_FLUSH_MS);
 
 function broadcastPeerCount(roomCode) {
   const room = rooms.get(roomCode);
@@ -158,7 +235,7 @@ const keepalive = setInterval(() => {
   });
 }, 15000);
 
-wss.on('close', () => clearInterval(keepalive));
+wss.on('close', () => { clearInterval(keepalive); clearInterval(reportFlush); });
 
 // ─── Start ────────────────────────────────────────────────────────────────────
 http.listen(PORT, '0.0.0.0', () => {

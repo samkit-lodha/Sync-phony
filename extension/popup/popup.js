@@ -20,6 +20,10 @@ const peerStatus      = $('peerStatus');
 const mobileShare     = $('mobileShare');
 const shareUrl        = $('shareUrl');
 const btnCopy         = $('btnCopy');
+const roomSync        = $('roomSync');
+const syncVerdict     = $('syncVerdict');
+const syncWorst       = $('syncWorst');
+const syncList        = $('syncList');
 
 let selectedRole = 'admin';
 let currentServerUrl = '';
@@ -67,6 +71,8 @@ btnDisconnect.addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'disconnect' });
   showScreen('connect');
   setStatus('');
+  roomSync.classList.add('hidden');
+  syncList.textContent = '';
 });
 
 // ── Copy mobile link ──
@@ -89,6 +95,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       infoPeers.textContent = msg.peerCount || 0;
       adminControls.classList.toggle('hidden', msg.role !== 'admin');
       peerStatus.classList.toggle('hidden', msg.role !== 'peer');
+      roomSync.classList.toggle('hidden', msg.role !== 'admin');
       resetConnectBtn();
 
       // Show mobile share link for admin
@@ -106,6 +113,10 @@ chrome.runtime.onMessage.addListener((msg) => {
       infoPeers.textContent = msg.count;
       break;
 
+    case 'room_sync':
+      renderRoomSync(msg);
+      break;
+
     case 'connection_status':
       if (msg.status === 'disconnected') {
         showScreen('connect');
@@ -120,10 +131,22 @@ chrome.runtime.onMessage.addListener((msg) => {
 setInterval(() => {
   chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
     if (chrome.runtime.lastError) return;
-    if (status && infoClock) {
-      const offset = status.clockOffset;
-      infoClock.textContent = (!offset && offset !== 0) ? '—' : offset === 0 ? 'syncing…' : `${offset > 0 ? '+' : ''}${offset}ms`;
-    }
+    if (!status || !infoClock) return;
+
+    // An offset of exactly 0 is a legitimate reading, not a missing one. The old
+    // check treated it as "still syncing", so two machines with genuinely aligned
+    // clocks — the best case — reported a handshake that had in fact finished, for
+    // the whole session. Ask the worker whether it has an estimate instead of
+    // inferring it from the value.
+    if (!status.connected)  { infoClock.textContent = '—';        return; }
+    if (!status.clockReady) { infoClock.textContent = 'syncing…'; return; }
+
+    const o = status.clockOffset;
+    const u = status.clockUncertainty;
+    infoClock.textContent =
+      `${o > 0 ? '+' : ''}${o}ms` +
+      (u === null || u === undefined ? '' : ` ±${u}`) +
+      (status.clockConfident ? '' : ' · settling');
   });
 }, 1000);
 
@@ -139,8 +162,86 @@ chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
     infoPeers.textContent = status.peerCount || 0;   // ← fix
     adminControls.classList.toggle('hidden', status.role !== 'admin');
     peerStatus.classList.toggle('hidden', status.role !== 'peer');
+    // A popup opened mid-session has missed every broadcast so far — the worker
+    // keeps the last one so it doesn't sit blank until the next flush.
+    if (status.role === 'admin' && status.roomSync) renderRoomSync(status.roomSync);
   }
 });
+
+// ── Room-wide sync health (admin only) ──
+// Each listener can only measure its own drift, so this is the only place the room
+// as a whole is visible. It is the number worth checking before starting to play:
+// a listener that is 200ms out and quietly resyncing looks identical to a healthy
+// one from every other screen in the system.
+function renderRoomSync(msg) {
+  if (!roomSync) return;
+  if (selectedRole !== 'admin' && infoRole.textContent.indexOf('Host') === -1) {
+    roomSync.classList.add('hidden');
+    return;
+  }
+  roomSync.classList.remove('hidden');
+
+  const target = msg.targetMs || 30;
+  const { total = 0, live = 0, inSpec = 0, worst = null, listeners = [] } = msg;
+
+  // Verdict reflects only listeners actually playing. Reporting "0 of 3 in sync"
+  // while everyone is legitimately paused would train the host to ignore this.
+  let cls = 'ok', verdict;
+  if (total === 0) {
+    cls = 'ok';  verdict = 'No listeners yet';
+  } else if (live === 0) {
+    cls = 'ok';  verdict = `${total} listener${total !== 1 ? 's' : ''} · standing by`;
+  } else if (inSpec === live) {
+    cls = 'ok';  verdict = `${live} of ${total} in sync ✓`;
+  } else if (inSpec >= live / 2) {
+    cls = 'warn'; verdict = `${inSpec} of ${live} in sync`;
+  } else {
+    cls = 'bad';  verdict = `${inSpec} of ${live} in sync`;
+  }
+
+  roomSync.classList.remove('ok', 'warn', 'bad');
+  roomSync.classList.add(cls);
+  syncVerdict.textContent = verdict;
+  syncWorst.textContent   = worst === null ? '' : `worst ${worst > 0 ? '+' : ''}${worst}ms`;
+
+  syncList.textContent = '';
+  if (!listeners.length) {
+    const el = document.createElement('div');
+    el.className = 'sync-empty';
+    el.textContent = 'Waiting for listeners to join…';
+    syncList.appendChild(el);
+    return;
+  }
+
+  listeners.forEach(l => {
+    const row = document.createElement('div');
+    row.className = 'sync-row';
+
+    const id = document.createElement('span');
+    id.className = 'sync-row-id';
+    id.textContent = l.id || '—';
+
+    const state = document.createElement('span');
+    state.className = 'sync-row-state';
+    state.textContent = l.stale ? 'no report'
+                      : l.state === 'playing' ? (l.client === 'mobile' ? '📱 playing' : '💻 playing')
+                      : l.state;
+
+    const ms = document.createElement('span');
+    const showable = !l.stale && l.state === 'playing' && l.ms !== null;
+    if (!showable) {
+      ms.className = 'sync-row-ms none';
+      ms.textContent = '—';
+    } else {
+      const a = Math.abs(l.ms);
+      ms.className = 'sync-row-ms ' + (a <= target ? 'good' : a <= target * 2.5 ? 'mid' : 'bad');
+      ms.textContent = `${l.ms > 0 ? '+' : ''}${l.ms}ms`;
+    }
+
+    row.append(id, state, ms);
+    syncList.appendChild(row);
+  });
+}
 
 // ── Helpers ──
 function showScreen(name) {

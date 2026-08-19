@@ -13,6 +13,8 @@
 //   --skew  <ms>     deliberate clock error injected into our timestamps
 //   --pos   <secs>   starting position       (default: 0)
 //   --auto           run a scripted cycle instead of waiting for keypresses
+//   --play           just play, continuously, and never stop — a steady reference for
+//                    measuring drift and recovery without transitions muddying it
 //
 // Interactive keys (when run in a terminal):
 //   space  play / pause      s  seek +30s      b  simulate 2s of buffering
@@ -22,7 +24,8 @@
 // second admin. Disconnect your extension Host before starting this, or use a
 // different room code.
 
-const WebSocket = require('ws');
+const WebSocket   = require('ws');
+const { ClockSync } = require('./clock-sync');
 
 // ─── Args ────────────────────────────────────────────────────────────────────
 const argv = process.argv.slice(2);
@@ -36,6 +39,7 @@ const ROOM = flag('room', 'violin-session');
 const URL  = flag('url',  'ws://127.0.0.1:3000');
 const SKEW = Number(flag('skew', 0));
 const AUTO = has('auto');
+const PLAY = has('play');
 
 const c = { reset:'\x1b[0m', bold:'\x1b[1m', green:'\x1b[32m', red:'\x1b[31m',
             yellow:'\x1b[33m', cyan:'\x1b[36m', gray:'\x1b[90m', orange:'\x1b[38;5;214m' };
@@ -45,9 +49,7 @@ let position   = Number(flag('pos', 0));   // seconds into the "video"
 let state      = 'paused';
 let lastTick   = Date.now();
 
-let clockOffset  = 0;
-let pingSamples  = [];
-const CLOCK_SAMPLES = 8;
+const clock = new ClockSync();
 
 const ws = new WebSocket(URL);
 
@@ -55,34 +57,45 @@ ws.on('open', () => {
   console.log(`\n${c.bold}${c.orange}  Syncphony — Fake Host${c.reset}`);
   console.log(`  ${c.gray}server: ${URL}   room: ${ROOM}${c.reset}`);
   if (SKEW) console.log(`  ${c.yellow}injecting ${SKEW > 0 ? '+' : ''}${SKEW}ms of clock skew${c.reset}`);
-  ws.send(JSON.stringify({ type: 'join', room: ROOM, role: 'admin' }));
-  syncClock();
-  setInterval(syncClock, 30000);
+  ws.send(JSON.stringify({ type: 'join', room: ROOM, role: 'admin', client: 'sim-host' }));
+  clock.acquire.forEach(d => setTimeout(syncClock, d));   // fill the window fast
+  setInterval(syncClock, clock.syncInterval);
 });
 
 ws.on('message', raw => {
   let msg; try { msg = JSON.parse(raw); } catch { return; }
 
   if (msg.type === 'pong') {
-    const rtt    = Date.now() - msg.clientTime;
-    const offset = msg.serverTime - (msg.clientTime + rtt / 2);
-    pingSamples.push({ rtt, offset });
-    if (pingSamples.length >= CLOCK_SAMPLES) {
-      // Same lowest-RTT selection the real clients use.
-      const best = pingSamples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
-      clockOffset = Math.round(best.offset);
-      console.log(`  ${c.gray}clock offset ${clockOffset}ms (best RTT ${best.rtt}ms)${c.reset}`);
-    }
+    // Same estimator the real clients use — see clock-sync.js. The host's own
+    // offset error shifts every listener in the same direction, so it counts
+    // against the 30ms budget just as much as a listener's does.
+    clock.onPong(msg.clientTime, msg.serverTime);
   }
 
   if (msg.type === 'room_joined') {
     console.log(`  ${c.green}hosting${c.reset} — ${msg.peerCount} listener(s) connected`);
     banner();
-    if (AUTO) runAutoScript();
+    if (PLAY)      setState('playing', '(continuous)');
+    else if (AUTO) runAutoScript();
   }
 
   if (msg.type === 'peer_count') {
     console.log(`  ${c.cyan}listeners: ${msg.count}${c.reset}`);
+  }
+
+  // The room-wide sync report. This is the view a real host gets in the popup —
+  // printed here so the aggregation can be watched without loading the extension.
+  if (msg.type === 'room_sync') {
+    const rows = msg.listeners.map(l => {
+      const val = (l.stale || l.state !== 'playing' || l.ms === null)
+        ? `${c.gray}${l.stale ? 'no report' : l.state}${c.reset}`
+        : `${Math.abs(l.ms) <= msg.targetMs ? c.green : Math.abs(l.ms) <= msg.targetMs * 2.5 ? c.yellow : c.red}${l.ms > 0 ? '+' : ''}${l.ms}ms${c.reset}`;
+      return `${c.gray}${l.id}${c.reset} ${val}`;
+    }).join('  ');
+    const verdict = msg.live === 0 ? `${c.gray}standing by${c.reset}`
+      : msg.inSpec === msg.live ? `${c.green}${msg.live}/${msg.total} in sync${c.reset}`
+      : `${c.red}${msg.inSpec}/${msg.live} in sync${c.reset}`;
+    console.log(`  room: ${verdict}${msg.worst !== null ? c.gray + `  worst ${msg.worst > 0 ? '+' : ''}${msg.worst}ms` + c.reset : ''}   ${rows}`);
   }
 
   if (msg.type === 'error') {
@@ -101,17 +114,22 @@ ws.on('error', e => {
 ws.on('close', () => { console.log(`\n  ${c.gray}disconnected${c.reset}\n`); process.exit(0); });
 
 function syncClock() {
-  pingSamples = [];
-  for (let i = 0; i < CLOCK_SAMPLES; i++) {
-    setTimeout(() => sendJSON({ type: 'ping', clientTime: Date.now() }), i * 120);
-  }
+  clock.probeDelays().forEach(d =>
+    setTimeout(() => sendJSON({ type: 'ping', clientTime: Date.now() }), d));
+  setTimeout(() => {
+    const est = clock.commit();
+    if (est && est.how !== 'hold') {
+      console.log(`  ${c.gray}clock offset ${est.offset}ms ±${est.uncertainty}ms (${est.how}, best RTT ${est.rtt}ms, ${est.n}/${est.total} samples)${c.reset}`);
+    }
+  }, clock.commitDelay());
 }
 
 function sendJSON(obj) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
 }
 
-// ─── Heartbeat loop — same 250ms cadence as the real extension host ──────────
+// ─── Heartbeat loop — same cadence as the real extension host ────────────────
+const HEARTBEAT_MS = 100;
 setInterval(() => {
   const now = Date.now();
   if (state === 'playing') position += (now - lastTick) / 1000;
@@ -123,9 +141,9 @@ setInterval(() => {
     state,
     // SKEW is the whole point: it forges a wrong clock without touching the OS,
     // so you can see what a listener with a mis-set clock actually experiences.
-    t:     now + clockOffset + SKEW
+    t:     now + clock.offsetNow() + SKEW
   });
-}, 250);
+}, HEARTBEAT_MS);
 
 // ─── Controls ────────────────────────────────────────────────────────────────
 function setState(s, note) {
@@ -136,11 +154,12 @@ function setState(s, note) {
 }
 
 function banner() {
+  if (PLAY) { console.log(`  ${c.gray}continuous play — no transitions${c.reset}\n`); return; }
   if (AUTO) { console.log(`  ${c.gray}auto mode — scripted play/pause/seek cycle${c.reset}\n`); return; }
   console.log(`  ${c.gray}space play/pause · s seek +30 · r back 10 · b buffer 2s · q quit${c.reset}\n`);
 }
 
-if (!AUTO && process.stdin.isTTY) {
+if (!AUTO && !PLAY && process.stdin.isTTY) {
   process.stdin.setRawMode(true);
   process.stdin.resume();
   process.stdin.on('data', key => {

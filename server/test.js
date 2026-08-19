@@ -314,6 +314,99 @@ async function testPhase5() {
   } catch(e) { fail('Mobile peer joins room without admin', e.message); }
 }
 
+// ─── Phase 6 — Room sync reporting ───────────────────────────────────────────
+async function testPhase6() {
+  phase('Phase 6 — Room Sync Reporting');
+
+  try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'sync-a', role:'admin' });
+    send(peer,  { type:'join', room:'sync-a', role:'peer', client:'mobile' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    send(peer, { type:'drift', ms: 12, state:'playing' });
+    const rs = await waitFor(admin, m=>m.type==='room_sync' && m.listeners.some(l=>l.ms===12), 4000);
+    const row = rs.listeners.find(l=>l.ms===12);
+    if (row && row.state==='playing' && row.client==='mobile' && rs.inSpec===1 && rs.live===1 && rs.worst===12) {
+      pass('Peer drift reaches the admin', `worst ${rs.worst}ms, ${rs.inSpec}/${rs.live} in spec`);
+    } else {
+      fail('Peer drift reaches the admin', JSON.stringify(rs));
+    }
+    close(admin); close(peer);
+  } catch(e) { fail('Peer drift reaches the admin', e.message); }
+  await sleep(200);
+
+  try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'sync-b', role:'admin' });
+    send(peer,  { type:'join', room:'sync-b', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    // A listener 200ms out must be counted out of spec, not quietly averaged away.
+    send(peer, { type:'drift', ms: 200, state:'playing' });
+    const rs = await waitFor(admin, m=>m.type==='room_sync' && m.listeners.some(l=>l.ms===200), 4000);
+    if (rs.inSpec===0 && rs.live===1 && rs.worst===200) pass('Out-of-spec listener is flagged', `worst ${rs.worst}ms`);
+    else fail('Out-of-spec listener is flagged', JSON.stringify(rs));
+    close(admin); close(peer);
+  } catch(e) { fail('Out-of-spec listener is flagged', e.message); }
+  await sleep(200);
+
+  try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'sync-c', role:'admin' });
+    send(peer,  { type:'join', room:'sync-c', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    // A paused listener is not "out of sync" — it is not in the race. Counting it
+    // would make the indicator cry wolf every time the host stops playing.
+    send(peer, { type:'drift', ms: null, state:'paused' });
+    const rs = await waitFor(admin, m=>m.type==='room_sync' && m.listeners.some(l=>l.state==='paused'), 4000);
+    if (rs.live===0 && rs.total===1 && rs.worst===null) pass('Paused listener excluded from the verdict');
+    else fail('Paused listener excluded from the verdict', JSON.stringify(rs));
+    close(admin); close(peer);
+  } catch(e) { fail('Paused listener excluded from the verdict', e.message); }
+  await sleep(200);
+
+  try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'sync-d', role:'admin' });
+    send(peer,  { type:'join', room:'sync-d', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    // Garbage from a client should skew one row at most, never the server.
+    send(peer, { type:'drift', ms:'not-a-number', state:{ nope:1 } });
+    send(peer, { type:'drift', ms: 1e12, state:'playing' });
+    await sleep(1500);
+    const h = await httpGet(HEALTH_URL);
+    if (h.status==='ok') pass('Malformed drift handled gracefully');
+    else fail('Malformed drift handled gracefully');
+    close(admin); close(peer);
+  } catch(e) { fail('Malformed drift handled gracefully', e.message); }
+  await sleep(200);
+
+  try {
+    const peerA = await openWS(), peerB = await openWS();
+    send(peerA, { type:'join', room:'sync-e', role:'peer' });
+    send(peerB, { type:'join', room:'sync-e', role:'peer' });
+    await waitFor(peerA, m=>m.type==='room_joined');
+    await waitFor(peerB, m=>m.type==='room_joined');
+
+    // Drift is for the host's eyes. Fanning it out to every peer would turn one
+    // report into N-squared traffic and tell listeners nothing they can act on.
+    let leaked = false;
+    peerB.on('message', raw => { try { if (JSON.parse(raw).type==='room_sync') leaked = true; } catch {} });
+    send(peerA, { type:'drift', ms: 5, state:'playing' });
+    await sleep(1500);
+    if (!leaked) pass('room_sync is not broadcast to peers');
+    else fail('room_sync is not broadcast to peers', 'a peer received it');
+    close(peerA); close(peerB);
+  } catch(e) { fail('room_sync is not broadcast to peers', e.message); }
+}
+
 function printSummary() {
   const total  = results.length;
   const passed = results.filter(r=>r.ok).length;
@@ -338,6 +431,7 @@ async function main() {
   const up = await testPhase1();
   if (!up) { printSummary(); process.exit(1); }
   await testPhase2(); await testPhase3(); await testPhase4(); await testPhase5();
+  await testPhase6();
   printSummary();
   process.exit(results.every(r=>r.ok) ? 0 : 1);
 }

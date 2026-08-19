@@ -7,7 +7,6 @@
 
   let role          = null;
   let watchdogTimer = null;
-  let nudgeTimer    = null;
   let statePoller   = null;
   let lastState       = null;
   let lastBeat        = null;
@@ -16,11 +15,65 @@
   let startReadyTimer = null;
   let startOnTime     = true;
   let playLatency     = 120;   // ms from play() to actual sound — measured per machine
+  let seekObserved    = 200;   // ms from seekTo() to the seek landing — measured too
+  let trimming        = false; // currently leaning the rate to close an error
+  let appliedRate     = 1;
+  let breachSince     = 0;     // when the error first left SYNC_TARGET
+  let lastResyncAt    = 0;
+  let lastSeekAt      = 0;
+  let lastDriftReport = 0;
+  let seekSettleUntil = 0;
+  let startSettleUntil = 0;
 
   const WATCHDOG_TIMEOUT = 600;
-  const DRIFT_IGNORE     = 0.08;
-  const DRIFT_NUDGE      = 0.50;
-  const START_LEAD       = 0.40;   // seconds of pre-buffer before a scheduled start
+  // The sampling rate of the whole loop. Every correction waits at least one of
+  // these to notice anything, so it sets the floor on detection latency. On a LAN
+  // the extra traffic is nothing — 10/sec/listener of ~80 bytes.
+  const HEARTBEAT_MS     = 100;
+  // How often this listener tells the host how it is doing. Only the host sees it,
+  // and at one message every two seconds it costs nothing next to the heartbeat
+  // stream already flowing the other way.
+  const DRIFT_REPORT_MS  = 2000;
+  // The lead cannot be a constant. A start is released only once the seek has
+  // landed, and sound only arrives playLatency after that — so if the lead is
+  // shorter than seek + playLatency, play() is necessarily called after the instant
+  // it was aiming at. The start is then structurally late, startOnTime goes false,
+  // and the latency estimator stops learning: it pins at the boundary and stays
+  // there however many starts follow. Size the lead from what this device actually
+  // costs, and keep a floor so a fast machine still pre-buffers something.
+  const MIN_START_LEAD   = 400;    // ms — floor on the pre-buffer
+  const MAX_START_LEAD   = 900;    // ...and a ceiling. See the note in armStart.
+  const LEAD_MARGIN      = 120;    // ms of slack above the measured costs
+
+  // ─── Sync tolerance ───────────────────────────────────────────────────────
+  // 30ms is the design bound — roughly where the ear stops fusing two sources
+  // into one and starts hearing a slap. Everything below is sized to hold it.
+  const SYNC_TARGET     = 0.030;  // engage correction beyond this
+  const SYNC_RELEASE    = 0.010;  // disengage below this. The gap is deliberate:
+                                  // equal thresholds chatter across the line
+  // Correction ladder. Each tier exists because the one below it is too slow for
+  // the error it would be asked to absorb: the trim ceiling is 5%, i.e. 50ms of
+  // correction per second, so a 150ms error would take three seconds to walk off.
+  // Deliberately high. A seek on an MSE player is not a cheap correction: outside
+  // the buffered range it refetches segments, and it discards buffer on the way.
+  // It is worth paying only for an error the trim genuinely cannot walk off.
+  const SEEK_AT         = 0.250;
+  const RESYNC_AT       = 0.300;  // beyond this, seek from cold lands badly — reschedule
+  const MAX_TRIM        = 0.05;   // ±5%. The old ±8% is a 1.3-semitone stretch,
+                                  // audible on sustained tones; this is a ceiling
+                                  // the proportional law rarely reaches
+  const TRIM_HORIZON    = 1.5;    // seconds over which a given error is erased
+  const RESYNC_COOLDOWN = 4000;
+  const SEEK_COOLDOWN   = 4000;   // While it blocks, the trim still runs: correction
+                                  // degrades to slower, it never stops.
+  const IN_BUFFER_SEEK  = 60;     // ms a seek costs when the target is already buffered
+  const BUFFER_MARGIN   = 1.0;    // require this much buffered runway past the target
+  const BREACH_MS       = 200;    // sustained this long before acting
+  // Correction is held off for this long after a start so measureStartError can read
+  // the raw error. Without the hold the trim eats the very quantity the measurement
+  // exists to read, and playLatency converges to less than the truth, start after
+  // start — it never learns the latency it is there to cancel.
+  const START_MEASURE   = 700;
 
   // This machine's play() latency is a hardware/browser property, not a session
   // one — carry it across reloads so the first start of a performance is already
@@ -46,7 +99,51 @@
   function play()          { const v = getVideo(); if (v && v.paused)  v.play().catch(() => {}); }
   function pause()         { const v = getVideo(); if (v && !v.paused) v.pause(); }
   function seekTo(pos)     { const v = getVideo(); if (v) v.currentTime = pos; }
-  function setRate(rate)   { const v = getVideo(); if (v) v.playbackRate = rate; }
+
+  // Writing playbackRate 4x/sec with imperceptibly different values is pointless
+  // churn — only commit a real change.
+  function setRate(rate) {
+    const v = getVideo();
+    if (!v) return;
+    if (Math.abs(rate - appliedRate) < 0.002) return;
+    appliedRate = rate;
+    // Time-stretch, don't transpose. Chrome defaults this on, but a reference
+    // track that shifts pitch under a player is useless to a musician, so state
+    // it rather than inherit it.
+    if ('preservesPitch'       in v) v.preservesPitch       = true;
+    if ('webkitPreservesPitch' in v) v.webkitPreservesPitch = true;
+    v.playbackRate = rate;
+  }
+
+  // The listener is the only party that can measure its own drift, so it is the only
+  // party that can report it. Without this the host can count listeners but knows
+  // nothing about whether any of them are actually with it.
+  function reportDrift(ms, state) {
+    const now = Date.now();
+    if (now - lastDriftReport < DRIFT_REPORT_MS) return;
+    lastDriftReport = now;
+    try { chrome.runtime.sendMessage({ type: 'drift_report', ms, state }); } catch {}
+  }
+
+  // A seek is only cheap when the target is already buffered. Outside the buffered
+  // range YouTube has to refetch segments over the network — that IS a rebuffer, and
+  // it is exactly what the correction was supposed to prevent. Worse, seeking
+  // discards buffer on the way, so repeating it compounds: each correction makes the
+  // next stall more likely. Never seek blind; if the target is not already loaded,
+  // leave it to the trim, which costs nothing.
+  function isBuffered(v, t) {
+    if (!v || !v.buffered || !v.buffered.length) return false;
+    for (let i = 0; i < v.buffered.length; i++) {
+      if (t >= v.buffered.start(i) + 0.05 && t <= v.buffered.end(i) - BUFFER_MARGIN) return true;
+    }
+    return false;
+  }
+
+  function releaseTrim() {
+    if (!trimming && appliedRate === 1) return;
+    trimming = false;
+    setRate(1.0);
+  }
 
   function reportPlayerState() {
     const state = getState();
@@ -66,7 +163,7 @@
       v.addEventListener(evt, reportPlayerState);
     });
     clearInterval(statePoller);
-    statePoller = setInterval(reportPlayerState, 250);
+    statePoller = setInterval(reportPlayerState, HEARTBEAT_MS);
   }
 
   function applyHeartbeat(msg) {
@@ -77,26 +174,49 @@
     watchdogTimer = setTimeout(() => {
       console.log('[Syncphony] Watchdog fired — pausing');
       abortStart();
+      releaseTrim();
       pause();
     }, WATCHDOG_TIMEOUT);
 
     // `t` is server time; `clockOffset` (serverTime - ourLocalTime) comes from the
     // background worker's NTP handshake. Subtracting it puts `t` on our own clock,
     // so `hostT0` is the local-clock instant that `pos` describes.
-    const { pos, state, t, clockOffset = 0 } = msg;
+    const { pos, state, t, clockOffset = 0, clockConfident = true } = msg;
     const hostT0      = t - clockOffset;
     const expectedPos = pos + (state === 'playing' ? (Date.now() - hostT0) / 1000 : 0);
 
     lastBeat = { pos, state, hostT0 };
+
+    if (!clockConfident) {
+      // Starting playback against a clock estimate that has not settled is the one
+      // error the drift loop cannot talk its way out of: it lands accurately on a
+      // target that is simply wrong, and then holds there, reporting no drift. One
+      // round is the worst estimate the session will ever have, so wait for a
+      // second. The host is usually still talking to the room anyway.
+      abortStart();
+      releaseTrim();
+      pause();
+      lastState = null;   // first beat after it settles reads as a fresh transition
+      updateBadgeDrift(null, 'syncing…');
+      reportDrift(null, 'syncing');
+      return;
+    }
 
     const transitioned = state !== lastState;
     lastState = state;
 
     if (state === 'paused' || state === 'buffering') {
       abortStart();
+      releaseTrim();
+      breachSince = seekSettleUntil = 0;
       pause();
-      seekTo(pos);
+      // Only if we are actually somewhere else. This runs on every heartbeat, so an
+      // unguarded assignment re-seeks 10x/sec for as long as the host stays paused —
+      // and on MSE a seek is never free, so a paused room would sit there
+      // rebuffering and then start from a cold player.
+      if (Math.abs(getPos() - pos) > 0.05) seekTo(pos);
       updateBadgeDrift(null, state === 'buffering' ? 'buffering' : 'paused');
+      reportDrift(null, state);
       return;
     }
 
@@ -109,26 +229,90 @@
     // Instead: aim at a position slightly ahead, buffer there while paused, and
     // release at the exact moment the host reaches it.
     if (transitioned) {
+      releaseTrim();
+      breachSince = 0;
       armStart(pos, hostT0);
       updateBadgeDrift(null, 'starting…');
+      reportDrift(null, 'starting');
       return;
     }
 
-    if (starting) return;   // a start is scheduled — don't fight it with corrections
+    if (starting) { reportDrift(null, 'starting'); return; }   // don't fight a scheduled start
 
-    const delta = expectedPos - getPos();
-    updateBadgeDrift(delta * 1000);
+    const err = expectedPos - getPos();   // positive = we are behind the host
+    const mag = Math.abs(err);
+    updateBadgeDrift(err * 1000);
+    reportDrift(err * 1000, 'playing');
 
-    if (Math.abs(delta) > DRIFT_NUDGE) {
-      console.log('[Syncphony] Hard seek, delta:', delta.toFixed(3));
-      seekTo(expectedPos);
-      setTimeout(() => play(), 80);
-    } else if (Math.abs(delta) > DRIFT_IGNORE) {
-      setRate(delta > 0 ? 1.08 : 0.92);
-      clearTimeout(nudgeTimer);
-      nudgeTimer = setTimeout(() => setRate(1.0), 1500);
-    } else {
-      setRate(1.0);
+    if (Date.now() < startSettleUntil) return;   // let the start error stand to be measured
+    if (Date.now() < seekSettleUntil)  return;   // a seek is still landing
+
+    // One reading is not evidence. currentTime is quantised, and a GC pause or a
+    // single late heartbeat is indistinguishable from real drift — at 4 readings
+    // a second, acting on one sample means acting on noise several times a second.
+    // Held in time rather than a count of readings, so the heartbeat rate can change
+    // without silently changing how long the loop waits before it acts.
+    if (mag > SYNC_TARGET) { if (!breachSince) breachSince = Date.now(); }
+    else breachSince = 0;
+    const breached = breachSince && Date.now() - breachSince >= BREACH_MS;
+
+    // Too far to trim: 5% needs six seconds to close 300ms. Re-run the start
+    // scheduler instead — it pre-buffers and releases on time, so it lands where
+    // it aimed, where a bare seek-and-play pays the decoder cold-start cost blind
+    // and leaves an error nothing measured.
+    if (mag > RESYNC_AT && breached && Date.now() - lastResyncAt > RESYNC_COOLDOWN) {
+      console.log('[Syncphony] Resync, error:', err.toFixed(3));
+      lastResyncAt = Date.now();
+      releaseTrim();
+      breachSince = 0;
+      armStart(pos, hostT0);
+      updateBadgeDrift(null, 'resyncing…');
+      return;
+    }
+
+    // Middle tier: too big to walk off, too small to be worth a silent re-buffer.
+    // One seek costs a single audible skip and lands immediately; trimming the same
+    // error costs seconds of being audibly out. Rate-limited, because doing this on
+    // every heartbeat is exactly the stutter the old code produced.
+  // A seek costs real time — the player rebuffers while it lands. Seeking to where
+  // the host is NOW therefore arrives exactly that far behind again, which is why
+  // the original correct-by-seeking never converged and just stuttered. Aim at
+  // where the host WILL be once the seek has landed, using the same measured seek
+  // cost the start scheduler uses.
+    // Aim ahead by what an IN-BUFFER seek costs — a small constant. It must not use
+    // seekObserved: that is measured from the start scheduler, which deliberately
+    // seeks into unbuffered territory and so measures a cold seek. Using it here
+    // aimed hundreds of ms past the host, landing outside the buffer every time.
+    if (mag > SEEK_AT && breached && Date.now() - lastSeekAt > SEEK_COOLDOWN &&
+        isBuffered(v, expectedPos + IN_BUFFER_SEEK / 1000)) {
+      const aim = expectedPos + IN_BUFFER_SEEK / 1000;
+      console.log('[Syncphony] Micro-seek, error:', err.toFixed(3));
+      lastSeekAt  = Date.now();
+      releaseTrim();
+      breachSince = 0;
+      seekTo(aim);
+      // The player rebuffers while the seek lands, so readings taken during it are
+      // measuring the seek rather than drift. Acting on them fires a correction for
+      // a gap that is about to close on its own.
+      seekSettleUntil = Date.now() + IN_BUFFER_SEEK + 150;
+      // Then keep trimming until the residue is under SYNC_RELEASE instead of
+      // stopping at "under 30ms". A seek lands within spec but not precisely, and
+      // banking that residue spends most of the budget for nothing — the trim that
+      // removes it is inaudible, so there is no reason to keep it.
+      trimming = true;
+      return;
+    }
+
+    // Proportional, recomputed every heartbeat, decaying to 1.0 as the error
+    // closes. The old fixed ±8%-for-1.5s was bang-bang — ~120ms of authority per
+    // burst, fired open-loop the moment drift passed 80ms, so it always overshot
+    // and then hunted. Here the rate follows the error, so the loop settles.
+    if (trimming ? mag > SYNC_RELEASE : !!breached) {
+      trimming = true;
+      const trim = Math.max(-MAX_TRIM, Math.min(MAX_TRIM, err / TRIM_HORIZON));
+      setRate(1 + trim);
+    } else if (trimming) {
+      releaseTrim();
     }
 
     if (v.paused) play();
@@ -146,11 +330,21 @@
     starting = true;
     v.pause();
 
-    const targetPos = pos + (Date.now() - hostT0) / 1000 + START_LEAD;
+    // Bounded, and deliberately NOT fed by seekObserved. The start seeks AHEAD into
+    // territory that is not buffered yet, so the further ahead it aims, the longer
+    // that seek takes — feeding that measurement back into the lead makes every
+    // start aim further than the last, which makes it slower still. On a player
+    // whose seek cost is independent of distance the loop is invisible; on MSE,
+    // where cost grows with distance, it runs away and every start rebuffers.
+    // playLatency is bounded and does not depend on how far we seek, so it is safe.
+    const lead      = Math.min(MAX_START_LEAD,
+                               Math.max(MIN_START_LEAD, playLatency + LEAD_MARGIN));
+    const targetPos = pos + (Date.now() - hostT0) / 1000 + lead / 1000;
     // Wall-clock instant the host itself reaches targetPos, pulled forward by how
     // long this machine takes to turn play() into audible sound.
     const startAt   = hostT0 + (targetPos - pos) * 1000 - playLatency;
 
+    const seekIssuedAt = Date.now();
     seekTo(targetPos);
 
     let released = false;
@@ -165,13 +359,17 @@
       if (released) return;
       released = true;
       cleanup();
+      // Still measured, but only to size the post-seek settle window — never to
+      // size the next seek. Clamped so one pathological start cannot poison it.
+      seekObserved = Math.min(2000, seekObserved * 0.5 + (Date.now() - seekIssuedAt) * 0.5);
 
       const wait  = startAt - Date.now();
       startOnTime = wait > 0;   // if buffering overran we started late — see measureStartError
       startTimer  = setTimeout(() => {
         play();
         starting = false;
-        setTimeout(measureStartError, 900);
+        startSettleUntil = Date.now() + START_MEASURE;
+        setTimeout(measureStartError, START_MEASURE);
       }, Math.max(0, wait));
     };
 
@@ -183,7 +381,10 @@
 
     v.addEventListener('seeked',  onReady);
     v.addEventListener('canplay', onReady);
-    startReadyTimer = setTimeout(release, 1200);   // never hang if neither event lands
+    // Never hang if neither event lands. Scales with the lead: a device whose seeks
+    // genuinely take that long would otherwise get a premature release every time,
+    // which both starts late and feeds a fictitious seek time back into the lead.
+    startReadyTimer = setTimeout(release, Math.max(1200, lead));
   }
 
   function abortStart() {
@@ -239,6 +440,8 @@
           clearInterval(statePoller);
           clearTimeout(watchdogTimer);
           abortStart();
+          releaseTrim();
+          breachSince = 0;
           lastState = null;   // next heartbeat counts as a fresh transition
           lastBeat  = null;
           if (role === 'peer') pause();
