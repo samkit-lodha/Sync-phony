@@ -25,6 +25,12 @@
   let reportedVideoId = null;   // last id this tab told the worker about (host)
   let roomVideoId     = null;   // what the host says the room is playing (listener)
   let lastHref        = '';
+  let lastReportedState = null;
+  let lastReportedReady = null;
+  let lastClockConfident = true;   // updated from each heartbeat
+  let lastHeartbeatAt = 0;
+  let statusPoller    = null;
+  let wasMismatched   = false;
   let seekSettleUntil = 0;
   let startSettleUntil = 0;
 
@@ -121,11 +127,45 @@
   // The listener is the only party that can measure its own drift, so it is the only
   // party that can report it. Without this the host can count listeners but knows
   // nothing about whether any of them are actually with it.
+  // What the host actually needs to know before starting: this listener has the
+  // right video, has buffered enough to begin, and trusts its clock.
+  function isReady() {
+    const v = getVideo();
+    if (!v) return false;
+    if (!videoMatches()) return false;
+    if (!lastClockConfident) return false;
+    return v.readyState >= 3;
+  }
+
   function reportDrift(ms, state) {
-    const now = Date.now();
-    if (now - lastDriftReport < DRIFT_REPORT_MS) return;
-    lastDriftReport = now;
-    try { chrome.runtime.sendMessage({ type: 'drift_report', ms, state }); } catch {}
+    const now   = Date.now();
+    const ready = isReady();
+    // Drift is a metric and can wait for the next tick; readiness is an event the
+    // host is actively waiting on, so a change in it goes out immediately rather
+    // than up to two seconds later.
+    const changed = state !== lastReportedState || ready !== lastReportedReady;
+    if (!changed && now - lastDriftReport < DRIFT_REPORT_MS) return;
+    lastDriftReport   = now;
+    lastReportedState = state;
+    lastReportedReady = ready;
+    try { chrome.runtime.sendMessage({ type: 'drift_report', ms, state, ready }); } catch {}
+  }
+
+  // Before the host starts anything there are no heartbeats to hang a report on, and
+  // that is exactly the moment the host most wants the roster — everyone loading a
+  // new piece, nobody playing yet. Report our own state on a timer instead, and step
+  // aside as soon as heartbeats are driving us.
+  function reportStatus() {
+    if (role !== 'peer') return;
+    if (Date.now() - lastHeartbeatAt < 1000) return;   // heartbeats have it covered
+    const v = getVideo();
+    let state;
+    if (!videoMatches())        state = 'wrong-video';
+    else if (!v)                state = 'loading';
+    else if (!lastClockConfident) state = 'syncing';
+    else if (v.readyState >= 3) state = 'ready';
+    else                        state = 'loading';
+    reportDrift(null, state);
   }
 
   // A seek is only cheap when the target is already buffered. Outside the buffered
@@ -177,7 +217,18 @@
   // the fast path; the href check in the state poller is the backstop for when
   // YouTube renames it or stops firing it.
   document.addEventListener('yt-navigate-finish', () => {
-    if (role === 'admin') setTimeout(() => reportVideo(), 300);
+    if (role === 'admin') { setTimeout(() => reportVideo(), 300); return; }
+    if (role !== 'peer') return;
+    // A listener navigating — Back, or opening something else — has just changed
+    // whether it still matches the room. Reflect that immediately rather than
+    // waiting for the next heartbeat, and re-assert the badge, which does not
+    // reliably survive YouTube swapping the page around it.
+    setTimeout(() => {
+      showStatusBadge(role, true);
+      if (!videoMatches()) { pause(); updateBadgeDrift(null, 'wrong video'); }
+      lastHeartbeatAt = 0;   // let the status timer speak even mid-playback
+      reportStatus();
+    }, 300);
   });
 
   // A listener has no business syncing to a position in something it is not playing.
@@ -226,16 +277,30 @@
       abortStart();
       releaseTrim();
       breachSince = 0;
+      wasMismatched = true;
       pause();
       updateBadgeDrift(null, 'wrong video');
       reportDrift(null, 'wrong-video');
       return;
     }
 
+    // Back on the room's video. Forget everything learned while we were elsewhere:
+    // the host has been playing throughout, so state has not "transitioned" and the
+    // loop would otherwise treat a several-minute gap as ordinary drift and hard-seek
+    // through it. Clearing this makes the next beat a fresh scheduled start.
+    if (wasMismatched) {
+      wasMismatched = false;
+      lastState = null;
+      lastBeat  = null;
+      updateBadgeDrift(null, 'rejoining…');
+    }
+
     // `t` is server time; `clockOffset` (serverTime - ourLocalTime) comes from the
     // background worker's NTP handshake. Subtracting it puts `t` on our own clock,
     // so `hostT0` is the local-clock instant that `pos` describes.
+    lastHeartbeatAt = Date.now();
     const { pos, state, t, clockOffset = 0, clockConfident = true } = msg;
+    lastClockConfident = clockConfident;
     const hostT0      = t - clockOffset;
     const expectedPos = pos + (state === 'playing' ? (Date.now() - hostT0) / 1000 : 0);
 
@@ -480,6 +545,10 @@
         if (role === 'admin') {
           waitForVideo(attachAdminListeners);
           reportVideo(true);   // tell the room what we are on, before any heartbeat
+        } else {
+          clearInterval(statusPoller);
+          statusPoller = setInterval(reportStatus, 1000);
+          reportStatus();
         }
         break;
 
@@ -490,6 +559,7 @@
           const ok = videoMatches();
           console.log('[Syncphony] Room video:', msg.videoId, ok ? '(match)' : '(MISMATCH)');
           if (!ok) { pause(); updateBadgeDrift(null, 'wrong video'); }
+          reportStatus();   // the answer just changed — say so now, not in a second
         }
         break;
       case 'heartbeat':
@@ -507,6 +577,8 @@
         role = null;
         roomVideoId = null;
         reportedVideoId = null;
+        clearInterval(statusPoller);
+        lastReportedState = lastReportedReady = null;
         showStatusBadge(null, false);
         clearInterval(statePoller);
         clearTimeout(watchdogTimer);
@@ -533,6 +605,8 @@
           abortStart();
           releaseTrim();
           breachSince = 0;
+          clearInterval(statusPoller);
+          lastReportedState = lastReportedReady = null;
           lastState = null;   // next heartbeat counts as a fresh transition
           lastBeat  = null;
           if (role === 'peer') pause();
@@ -588,12 +662,30 @@
   // ─── Restore on tab reload ─────────────────────────────────────────────────
   chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
     if (chrome.runtime.lastError) return;
-    if (status && status.connected) {
-      role = status.role;
-      showStatusBadge(role, true);
-      if (role === 'admin') waitForVideo(attachAdminListeners);
-      console.log('[Syncphony] Restored session as', role);
+    if (!status || !status.connected) return;
+
+    role = status.role;
+    showStatusBadge(role, true);
+
+    // room_video is a one-shot push, sent when the host reports. A content script
+    // that loads AFTER that — a reload, or a navigation that reloads the document —
+    // never sees it, and a null roomVideoId means "no opinion", so the listener
+    // would sync happily to whatever it happened to be on. Pull it instead of
+    // relying on having been present for the broadcast.
+    if (status.roomVideo && status.roomVideo.videoId) {
+      roomVideoId = status.roomVideo.videoId;
     }
+
+    if (role === 'admin') {
+      waitForVideo(attachAdminListeners);
+    } else if (role === 'peer') {
+      clearInterval(statusPoller);
+      statusPoller = setInterval(reportStatus, 1000);
+      if (!videoMatches()) { pause(); updateBadgeDrift(null, 'wrong video'); }
+      reportStatus();
+    }
+    console.log('[Syncphony] Restored session as', role,
+                roomVideoId ? `(room video ${roomVideoId}, ${videoMatches() ? 'match' : 'MISMATCH'})` : '');
   });
 
 })();

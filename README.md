@@ -142,6 +142,26 @@ Video ids are validated against `^[A-Za-z0-9_-]{11}$` server-side rather than
 trusted — the value is echoed to every listener and used to build a URL — and only
 the host can set one.
 
+## Readiness
+
+Before a piece starts, the useful question is not who is in sync but who is *able to
+start*. Listeners report a readiness flag alongside their drift, and the host's panel
+switches between the two: `3 of 4 ready · 1 waiting for tap` before playback,
+`4 of 4 in sync ✓` once it is running. Showing "0 of 3 in sync" while nobody is meant
+to be playing would train the host to ignore the panel.
+
+Readiness is decided by the client and merely counted by the server — only the client
+knows whether its player is loaded, on the right video, and, on a phone, unlocked for
+audio. That last one has no equivalent on a laptop: **without a user gesture a phone
+physically cannot make sound**, however loaded the video is, so an untapped phone
+reports not-ready and is named as the thing holding the room up.
+
+A readiness change is sent immediately rather than on the two-second drift cadence —
+drift is a metric that can wait for the next tick, readiness is an event the host is
+actively waiting on. Listeners also report on a timer when no heartbeats are flowing,
+which is exactly the moment the roster matters most: everyone loading a new piece and
+nobody playing yet.
+
 ## Room lifetime
 
 A room exists to serve its host, so it ends when the host does. Listeners used to be

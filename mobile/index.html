@@ -449,6 +449,10 @@
   let lastDriftReport = 0;
   let loadedVideoId   = null;   // what this phone actually has loaded
   let roomVideoId     = null;   // what the host says the room is playing
+  let lastReportedState = null;
+  let lastReportedReady = null;
+  let lastHeartbeatAt = 0;
+  let statusPoller    = null;
   let startSettleUntil = 0;
 
   // Scheduled start
@@ -620,6 +624,8 @@
   // Shared by the Leave button and by the server closing the room, so the two can
   // never fall out of step over what "left" means.
   function leaveSession() {
+    clearInterval(statusPoller);
+    lastReportedState = lastReportedReady = null;
     disconnect();
     endNudge();
     abortStart();
@@ -646,6 +652,7 @@
   playerOverlay.addEventListener('click', () => {
     tapUnlocked = true;
     playerOverlay.classList.add('hidden');
+    reportStatus();   // this is the gate the host is waiting on — report it at once
     // Playback is starting cold here. If the host is already mid-song, schedule the
     // start properly rather than hitting play and correcting afterwards — the
     // correction would pay the same cold-start cost all over again.
@@ -772,11 +779,42 @@
   // The phone is the only party that can measure its own drift, so it is the only
   // party that can report it. Without this a host counts phones but learns nothing
   // about whether any of them are actually with it.
+  // What the host needs before starting. The tap gate is the one that matters here
+  // and has no equivalent on a laptop: without a user gesture this phone physically
+  // cannot make sound, however loaded the video is.
+  function isReady() {
+    if (roomVideoId && loadedVideoId && roomVideoId !== loadedVideoId) return false;
+    if (!loadedVideoId || !playerReady) return false;
+    if (!tapUnlocked) return false;
+    return clockCommits >= 2;
+  }
+
   function reportDrift(ms, state) {
-    const now = Date.now();
-    if (now - lastDriftReport < DRIFT_REPORT_MS) return;
-    lastDriftReport = now;
-    send({ type: 'drift', ms, state });
+    const now   = Date.now();
+    const ready = isReady();
+    // Drift is a metric and can wait for the next tick; readiness is an event the
+    // host is actively waiting on, so a change goes out at once.
+    const changed = state !== lastReportedState || ready !== lastReportedReady;
+    if (!changed && now - lastDriftReport < DRIFT_REPORT_MS) return;
+    lastDriftReport   = now;
+    lastReportedState = state;
+    lastReportedReady = ready;
+    send({ type: 'drift', ms, state, ready });
+  }
+
+  // Before the host starts anything there are no heartbeats to hang a report on —
+  // and that is exactly when the host most wants the roster. Report on a timer, and
+  // stand aside once heartbeats are driving us.
+  function reportStatus() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (Date.now() - lastHeartbeatAt < 1000) return;
+    let state;
+    if (roomVideoId && loadedVideoId && roomVideoId !== loadedVideoId) state = 'wrong-video';
+    else if (!loadedVideoId || !playerReady) state = 'loading';
+    else if (!tapUnlocked)                   state = 'needs-tap';
+    else if (clockCommits < 2)               state = 'syncing';
+    else                                     state = 'ready';
+    reportDrift(null, state);
   }
 
   function disconnect() {
@@ -914,6 +952,8 @@
       }
 
       case 'room_joined': {
+        clearInterval(statusPoller);
+        statusPoller = setInterval(reportStatus, 1000);
         setStatus('connected', 'Connected');
         infoRoom.textContent = msg.room || roomCode;
         showSyncBar('waiting', 'Waiting for host to play…', '');
@@ -956,6 +996,7 @@
         roomVideoId = msg.videoId || null;
         const ok = !loadedVideoId || !roomVideoId || roomVideoId === loadedVideoId;
         console.log('[Syncphony] Room video:', roomVideoId, ok ? '(match)' : '(MISMATCH)');
+        reportStatus();   // the answer just changed — say so now, not in a second
         if (!ok) {
           ytCommand('pauseVideo');
           showSyncBar('paused', 'Different video to the host', msg.title || roomVideoId);
@@ -974,6 +1015,7 @@
 
   // ── Drift correction ──
   function applyHeartbeat(msg) {
+    lastHeartbeatAt = Date.now();
     // Reset watchdog
     clearTimeout(watchdogTimer);
     watchdogTimer = setTimeout(() => {

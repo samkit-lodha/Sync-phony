@@ -27,7 +27,13 @@ const syncVerdict     = $('syncVerdict');
 const syncWorst       = $('syncWorst');
 const syncList        = $('syncList');
 
+// What the role picker is currently set to — a form field, nothing more.
 let selectedRole = 'admin';
+// What we are ACTUALLY connected as. These are not the same thing: closing the
+// popup destroys this script, so selectedRole resets to its default on every
+// reopen. Anything depending on our real role must use this, restored from the
+// worker, or it silently behaves as a host the second time the popup is opened.
+let connectedRole = null;
 let currentServerUrl = '';
 let currentRoomCode  = '';
 let currentVideoId   = null;   // what the room is playing, per the host
@@ -72,6 +78,8 @@ btnConnect.addEventListener('click', () => {
 // ── Disconnect ──
 btnDisconnect.addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'disconnect' });
+  connectedRole = null;
+  videoWarn.classList.add('hidden');
   showScreen('connect');
   setStatus('');
   roomSync.classList.add('hidden');
@@ -91,6 +99,7 @@ chrome.runtime.onMessage.addListener((msg) => {
   switch (msg.type) {
 
     case 'room_joined':
+      connectedRole = msg.role;
       showScreen('connected');
       setStatus('connected');
       infoRoom.textContent = msg.room || currentRoomCode;
@@ -128,6 +137,8 @@ chrome.runtime.onMessage.addListener((msg) => {
       break;
 
     case 'room_closed':
+      connectedRole = null;
+      videoWarn.classList.add('hidden');
       showScreen('connect');
       setStatus('error');
       resetConnectBtn();
@@ -173,6 +184,11 @@ setInterval(() => {
     if (!status.connected)  { infoClock.textContent = '—';        return; }
     if (!status.clockReady) { infoClock.textContent = 'syncing…'; return; }
 
+    // The tab can navigate while the popup is open — a Back button, or the user
+    // opening another video — so re-check rather than only testing on open.
+    connectedRole = status.role || connectedRole;
+    checkTabVideo();
+
     const o = status.clockOffset;
     const u = status.clockUncertainty;
     infoClock.textContent =
@@ -186,6 +202,7 @@ setInterval(() => {
 chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
   if (chrome.runtime.lastError) return;
   if (status && status.connected) {
+    connectedRole   = status.role || null;
     currentRoomCode = status.roomCode || '';
     showScreen('connected');
     setStatus('connected');
@@ -209,18 +226,54 @@ chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
 // right timeline, wrong piece. The badge says so on the page; this says so where
 // the user is actually looking.
 function checkTabVideo() {
-  if (!currentVideoId || selectedRole === 'admin') { videoWarn.classList.add('hidden'); return; }
+  if (!currentVideoId || connectedRole !== 'peer') { videoWarn.classList.add('hidden'); return; }
   chrome.tabs.query({ url: 'https://www.youtube.com/watch*' }, (tabs) => {
     if (chrome.runtime.lastError || !tabs || !tabs.length) return;
     const onRight = tabs.some(t => {
       try { return new URL(t.url).searchParams.get('v') === currentVideoId; } catch { return false; }
     });
     videoWarn.classList.toggle('hidden', onRight);
-    if (!onRight) {
-      videoWarn.textContent = 'You are on a different video to the host — playback is held. ' +
-                              'Open the host\'s video to sync.';
-    }
+    if (onRight) return;
+
+    // Actionable rather than instructional: the message used to tell the listener to
+    // go and open the host's video, which is the manual step this whole line of work
+    // is trying to remove.
+    videoWarn.textContent = 'You are on a different video to the host — playback is held.';
+    const btn = document.createElement('button');
+    btn.className = 'btn-copy';
+    btn.style.marginTop = '7px';
+    btn.textContent = "Open host's video";
+    btn.addEventListener('click', () => {
+      const url = `https://www.youtube.com/watch?v=${currentVideoId}`;
+      if (tabs[0]) chrome.tabs.update(tabs[0].id, { url, active: true }, () => window.close());
+      else chrome.tabs.create({ url }, () => window.close());
+    });
+    videoWarn.appendChild(document.createElement('br'));
+    videoWarn.appendChild(btn);
   });
+}
+
+// Plain words for the wire states, since this panel is read at a glance mid-session.
+const STATE_LABEL = {
+  'ready':       'ready',
+  'loading':     'loading…',
+  'syncing':     'syncing clock…',
+  'needs-tap':   'waiting for tap',
+  'awaiting tap':'waiting for tap',
+  'wrong-video': 'WRONG VIDEO',
+  'playing':     'playing',
+  'paused':      'paused',
+  'buffering':   'buffering',
+  'starting':    'starting…',
+  'joining':     'joining…',
+};
+
+// What is actually holding the room up, rather than just how many are not ready.
+function describeBlocked(blocked) {
+  const parts = Object.entries(blocked || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([state, n]) => `${n} ${STATE_LABEL[state] || state}`);
+  return parts.join(' · ');
 }
 
 // ── Room-wide sync health (admin only) ──
@@ -230,34 +283,42 @@ function checkTabVideo() {
 // one from every other screen in the system.
 function renderRoomSync(msg) {
   if (!roomSync) return;
-  if (selectedRole !== 'admin' && infoRole.textContent.indexOf('Host') === -1) {
+  if (connectedRole !== 'admin') {
     roomSync.classList.add('hidden');
     return;
   }
   roomSync.classList.remove('hidden');
 
   const target = msg.targetMs || 30;
-  const { total = 0, live = 0, inSpec = 0, worst = null, listeners = [] } = msg;
+  const { total = 0, live = 0, inSpec = 0, worst = null, listeners = [],
+          present = 0, ready = 0, allReady = false, blocked = {} } = msg;
 
-  // Verdict reflects only listeners actually playing. Reporting "0 of 3 in sync"
-  // while everyone is legitimately paused would train the host to ignore this.
+  // Two different questions, and which one matters depends on what the room is
+  // doing. Before anything is playing the host wants to know who is READY; once
+  // playing, whether everyone is in TOLERANCE. Showing "0 of 3 in sync" at a
+  // moment when nobody is supposed to be playing would train the host to ignore
+  // this panel entirely.
   let cls = 'ok', verdict;
   if (total === 0) {
     cls = 'ok';  verdict = 'No listeners yet';
-  } else if (live === 0) {
-    cls = 'ok';  verdict = `${total} listener${total !== 1 ? 's' : ''} · standing by`;
-  } else if (inSpec === live) {
-    cls = 'ok';  verdict = `${live} of ${total} in sync ✓`;
-  } else if (inSpec >= live / 2) {
-    cls = 'warn'; verdict = `${inSpec} of ${live} in sync`;
+  } else if (live > 0) {
+    if (inSpec === live)          { cls = 'ok';   verdict = `${live} of ${total} in sync ✓`; }
+    else if (inSpec >= live / 2)  { cls = 'warn'; verdict = `${inSpec} of ${live} in sync`; }
+    else                          { cls = 'bad';  verdict = `${inSpec} of ${live} in sync`; }
+  } else if (allReady) {
+    cls = 'ok';   verdict = `${ready} of ${present} ready ✓`;
   } else {
-    cls = 'bad';  verdict = `${inSpec} of ${live} in sync`;
+    cls = 'warn'; verdict = `${ready} of ${present} ready`;
   }
 
   roomSync.classList.remove('ok', 'warn', 'bad');
   roomSync.classList.add(cls);
   syncVerdict.textContent = verdict;
-  syncWorst.textContent   = worst === null ? '' : `worst ${worst > 0 ? '+' : ''}${worst}ms`;
+  // While playing, the number that matters is the worst drift. While waiting, it is
+  // what is actually holding the room up.
+  syncWorst.textContent = live > 0
+    ? (worst === null ? '' : `worst ${worst > 0 ? '+' : ''}${worst}ms`)
+    : describeBlocked(blocked);
 
   syncList.textContent = '';
   if (!listeners.length) {
@@ -278,9 +339,10 @@ function renderRoomSync(msg) {
 
     const state = document.createElement('span');
     state.className = 'sync-row-state';
+    const device = l.client === 'mobile' ? '📱 ' : '💻 ';
     state.textContent = l.stale ? 'no report'
-                      : l.state === 'playing' ? (l.client === 'mobile' ? '📱 playing' : '💻 playing')
-                      : l.state;
+                      : device + (STATE_LABEL[l.state] || l.state);
+    if (!l.stale && l.ready && l.state !== 'playing') state.textContent += ' ✓';
 
     const ms = document.createElement('span');
     const showable = !l.stale && l.state === 'playing' && l.ms !== null;

@@ -174,6 +174,10 @@ function handleMessage(ws, msg) {
         // whole room's verdict.
         ms:    Number.isFinite(ms) ? Math.max(-600000, Math.min(600000, Math.round(ms))) : null,
         state: typeof msg.state === 'string' ? msg.state.slice(0, 16) : 'unknown',
+        // Reported by the client rather than inferred here: only it knows whether
+        // its player is actually loaded, on the right video, and — on a phone —
+        // unlocked for audio. The server counts; it does not judge.
+        ready: msg.ready === true,
         at:    Date.now(),
       };
       room.dirty = true;
@@ -251,9 +255,18 @@ function sendRoomSync(roomCode) {
       client: peer.meta.client,
       ms:     d ? d.ms : null,
       state:  d ? d.state : 'joining',
+      ready:  d ? d.ready === true : false,
       stale:  d ? (now - d.at) > REPORT_STALE_MS : true,
     });
   });
+
+  // Readiness and sync tolerance are different questions. A listener can be ready
+  // to start without playing yet, which is exactly the state the host is waiting on
+  // before a piece begins, and it must not be confused with being out of sync.
+  const present  = listeners.filter(l => !l.stale);
+  const readyN   = present.filter(l => l.ready).length;
+  const blocked  = present.filter(l => !l.ready)
+                          .reduce((acc, l) => { acc[l.state] = (acc[l.state] || 0) + 1; return acc; }, {});
 
   const live  = listeners.filter(l => !l.stale && l.state === 'playing' && l.ms !== null);
   const worst = live.length
@@ -268,6 +281,10 @@ function sendRoomSync(roomCode) {
     inSpec:    live.filter(l => Math.abs(l.ms) <= SYNC_TARGET_MS).length,
     worst,
     targetMs:  SYNC_TARGET_MS,
+    present:   present.length,
+    ready:     readyN,
+    allReady:  present.length > 0 && readyN === present.length,
+    blocked,
   });
 }
 

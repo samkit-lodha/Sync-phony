@@ -535,9 +535,15 @@ async function testPhase8() {
     await sleep(300);
 
     const late = await openWS();
+    // Arm BOTH waiters before joining. room_joined and room_video are sent
+    // back-to-back, and waitFor detaches on first match — so a waiter registered
+    // after the first await has already missed the second frame. Same ordering
+    // hazard as the peer_count checks in Phase 4.
+    const gotJoined = waitFor(late, m=>m.type==='room_joined', 3000);
+    const gotVideo  = waitFor(late, m=>m.type==='room_video',  3000);
     send(late, { type:'join', room:'vid-b', role:'peer' });
-    await waitFor(late, m=>m.type==='room_joined');
-    const msg = await waitFor(late, m=>m.type==='room_video', 3000);
+    await gotJoined;
+    const msg = await gotVideo;
     if (msg.videoId===VID) pass('Late joiner is told the current video on join');
     else fail('Late joiner is told the current video on join', JSON.stringify(msg));
     close(admin); close(late);
@@ -604,6 +610,82 @@ async function testPhase8() {
   } catch(e) { fail('Host changing video is pushed to the room', e.message); }
 }
 
+// ─── Phase 9 — Readiness ─────────────────────────────────────────────────────
+async function testPhase9() {
+  phase('Phase 9 — Readiness');
+
+  const room = async (name, peers=1) => {
+    const admin = await openWS();
+    send(admin, { type:'join', room:name, role:'admin' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    const ps = [];
+    for (let i=0;i<peers;i++) {
+      const p = await openWS();
+      send(p, { type:'join', room:name, role:'peer' });
+      await waitFor(p, m=>m.type==='room_joined');
+      ps.push(p);
+    }
+    return { admin, ps };
+  };
+
+  try {
+    const { admin, ps:[p1,p2] } = await room('rdy-a', 2);
+    send(p1, { type:'drift', ms:null, state:'ready',   ready:true  });
+    send(p2, { type:'drift', ms:null, state:'loading', ready:false });
+    const rs = await waitFor(admin, m=>m.type==='room_sync' && m.present===2, 4000);
+    if (rs.ready===1 && rs.allReady===false && rs.blocked.loading===1) {
+      pass('Readiness is aggregated and attributed', `${rs.ready}/${rs.present}, blocked: loading`);
+    } else fail('Readiness is aggregated and attributed', JSON.stringify(rs));
+    close(admin); close(p1); close(p2);
+  } catch(e) { fail('Readiness is aggregated and attributed', e.message); }
+  await sleep(200);
+
+  try {
+    const { admin, ps:[p1,p2] } = await room('rdy-b', 2);
+    send(p1, { type:'drift', ms:null, state:'ready', ready:true });
+    send(p2, { type:'drift', ms:null, state:'ready', ready:true });
+    const rs = await waitFor(admin, m=>m.type==='room_sync' && m.ready===2, 4000);
+    if (rs.allReady===true) pass('allReady is set only when every present listener is ready');
+    else fail('allReady is set only when every present listener is ready', JSON.stringify(rs));
+    close(admin); close(p1); close(p2);
+  } catch(e) { fail('allReady is set only when every present listener is ready', e.message); }
+  await sleep(200);
+
+  try {
+    // A phone that has not been tapped cannot make sound however loaded it is, so it
+    // must count as not-ready and be named as the thing holding the room up.
+    const { admin, ps:[p1] } = await room('rdy-c', 1);
+    send(p1, { type:'drift', ms:null, state:'needs-tap', ready:false });
+    const rs = await waitFor(admin, m=>m.type==='room_sync' && m.present===1, 4000);
+    if (rs.ready===0 && rs.blocked['needs-tap']===1) pass('An untapped phone blocks readiness and is named');
+    else fail('An untapped phone blocks readiness and is named', JSON.stringify(rs));
+    close(admin); close(p1);
+  } catch(e) { fail('An untapped phone blocks readiness and is named', e.message); }
+  await sleep(200);
+
+  try {
+    // Readiness must not be inferred from the state string, and must default false.
+    const { admin, ps:[p1] } = await room('rdy-d', 1);
+    send(p1, { type:'drift', ms:null, state:'ready' });          // no ready field
+    const rs = await waitFor(admin, m=>m.type==='room_sync' && m.present===1, 4000);
+    if (rs.ready===0 && rs.allReady===false) pass('Readiness defaults to false when unreported');
+    else fail('Readiness defaults to false when unreported', JSON.stringify(rs));
+    close(admin); close(p1);
+  } catch(e) { fail('Readiness defaults to false when unreported', e.message); }
+  await sleep(200);
+
+  try {
+    // Being ready is not being in sync: a ready listener that is not playing must
+    // not be counted against the sync verdict.
+    const { admin, ps:[p1] } = await room('rdy-e', 1);
+    send(p1, { type:'drift', ms:null, state:'ready', ready:true });
+    const rs = await waitFor(admin, m=>m.type==='room_sync' && m.ready===1, 4000);
+    if (rs.live===0 && rs.worst===null) pass('Ready-but-not-playing is excluded from the sync verdict');
+    else fail('Ready-but-not-playing is excluded from the sync verdict', JSON.stringify(rs));
+    close(admin); close(p1);
+  } catch(e) { fail('Ready-but-not-playing is excluded from the sync verdict', e.message); }
+}
+
 function printSummary() {
   const total  = results.length;
   const passed = results.filter(r=>r.ok).length;
@@ -631,6 +713,7 @@ async function main() {
   await testPhase6();
   await testPhase7();
   await testPhase8();
+  await testPhase9();
   printSummary();
   process.exit(results.every(r=>r.ok) ? 0 : 1);
 }

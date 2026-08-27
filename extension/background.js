@@ -341,7 +341,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // From the content script: this tab's measured drift, on its way to the host.
     case 'drift_report': {
       if (role === 'peer') {
-        send({ type: 'drift', ms: msg.ms, state: msg.state });
+        send({ type: 'drift', ms: msg.ms, state: msg.state, ready: msg.ready });
       }
       break;
     }
