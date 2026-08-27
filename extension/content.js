@@ -434,6 +434,28 @@
       case 'peer_count':
         updateBadgePeerCount(msg.count);
         break;
+      // The room no longer exists. Drop everything and stop presenting as joined.
+      case 'room_closed':
+        console.log('[Syncphony] Room closed:', msg.reason);
+        role = null;
+        showStatusBadge(null, false);
+        clearInterval(statePoller);
+        clearTimeout(watchdogTimer);
+        abortStart();
+        releaseTrim();
+        breachSince = 0;
+        lastState   = null;
+        lastBeat    = null;
+        pause();
+        break;
+
+      // Host is missing but the room is still being held for them.
+      case 'host_status':
+        if (role === 'peer') {
+          updateBadgeDrift(null, msg.present === false ? 'host gone…' : 'host back');
+        }
+        break;
+
       case 'connection_status':
         if (msg.status === 'disconnected') {
           showStatusBadge(null, false);

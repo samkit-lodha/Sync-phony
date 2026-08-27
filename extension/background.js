@@ -7,6 +7,7 @@ let serverUrl = null;
 let roomCode = null;
 let peerCount = 0;
 let lastRoomSync = null;   // most recent room-wide report, for a popup opened later
+let hostPresent  = true;   // false while the host is missing but the room still stands
 let reconnectTimer = null;
 let heartbeatInterval = null;
 let clockSyncInterval = null;
@@ -29,6 +30,7 @@ function connect(url, code, r) {
     console.log('[Syncphony] WS connected');
     clearTimeout(reconnectTimer);
     send({ type: 'join', room: roomCode, role, client: 'extension' });
+    hostPresent = true;
     // Drop the sample window but keep the applied offset: we can still serve a
     // usable estimate while the new one is acquired, and it slews in rather than
     // stepping. A genuinely different server trips the step threshold anyway.
@@ -234,6 +236,30 @@ function handleMessage(msg) {
       break;
     }
 
+    // The room is gone. This has to be handled explicitly rather than left to the
+    // socket closing: onclose reconnects after 2s and rejoins with the room code we
+    // still remember, which would recreate the very room the server just removed.
+    // disconnect() detaches that handler, so this stops for good.
+    case 'room_closed': {
+      console.log('[Syncphony] Room closed by server:', msg.reason);
+      const notice = { type: 'room_closed', room: msg.room, reason: msg.reason };
+      disconnect();
+      roomCode    = null;    // nothing to rejoin; the popup re-supplies it on Connect
+      hostPresent = true;
+      broadcastToTabs(notice);
+      sendToPopup(notice);
+      break;
+    }
+
+    // The host's socket dropped but the room is being held open for them.
+    case 'host_status': {
+      hostPresent = msg.present !== false;
+      const notice = { type: 'host_status', present: hostPresent, graceMs: msg.graceMs };
+      broadcastToTabs(notice);
+      sendToPopup(notice);
+      break;
+    }
+
     case 'peer_count': {
       peerCount = msg.count;
       broadcastToTabs({ type: 'peer_count', count: msg.count });
@@ -321,6 +347,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         clockReady,
         clockConfident:   clockCommits >= 2,
         peerCount,
+        hostPresent,
         roomSync:         lastRoomSync
       });
       break;

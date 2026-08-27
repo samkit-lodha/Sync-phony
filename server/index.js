@@ -21,13 +21,26 @@ const REPORT_FLUSH_MS = 1000;   // aggregate and send at most this often, per ro
 const REPORT_STALE_MS = 6000;   // a report older than this describes nothing current
 let nextClientId = 1;
 
+// ─── Room lifetime ────────────────────────────────────────────────────────────
+// A room exists to serve its host, so it ends when the host does. But not the
+// instant the socket drops: an MV3 service worker can be terminated by Chrome, and
+// a WiFi blip disconnects for a couple of seconds — clients reconnect on their own
+// within ~2s. Ending the room on every such flicker would eject a whole audience
+// mid-performance and make everyone rejoin by hand, which is worse than the stale
+// state it fixes. Hold the room briefly, tell the listeners the host is missing,
+// and only close if the host really does not come back. Set to 0 for immediate.
+const ADMIN_GRACE_MS = Number(process.env.ADMIN_GRACE_MS ?? 10000);
+
 // ─── HTTP server ──────────────────────────────────────────────────────────────
 const http = createServer((req, res) => {
 
   // Health check
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', rooms: rooms.size, uptime: process.uptime() }));
+    res.end(JSON.stringify({
+      status: 'ok', rooms: rooms.size, uptime: process.uptime(),
+      adminGraceMs: ADMIN_GRACE_MS,
+    }));
     return;
   }
 
@@ -89,7 +102,7 @@ function handleMessage(ws, msg) {
       if (typeof msg.client === 'string') ws.meta.client = msg.client.slice(0, 16);
       removeFromRoom(ws);
 
-      if (!rooms.has(room)) rooms.set(room, { admin: null, peers: new Set(), dirty: false });
+      if (!rooms.has(room)) rooms.set(room, { admin: null, peers: new Set(), dirty: false, closeTimer: null });
       const r = rooms.get(room);
 
       if (role === 'admin') {
@@ -98,6 +111,14 @@ function handleMessage(ws, msg) {
           return;
         }
         r.admin = ws;
+        // The host came back inside the grace window — call off the close and tell
+        // the listeners, who have been sitting paused waiting to hear either way.
+        if (r.closeTimer) {
+          clearTimeout(r.closeTimer);
+          r.closeTimer = null;
+          console.log(`[*] Admin returned to "${room}" — close cancelled`);
+          broadcastToPeers(r, { type: 'host_status', present: true });
+        }
       } else {
         r.peers.add(ws);
       }
@@ -152,18 +173,31 @@ function removeFromRoom(ws) {
   const room = rooms.get(roomCode);
 
   if (ws.meta.role === 'admin') {
+    if (room.admin !== ws) return;   // a stale socket losing a slot it no longer holds
     room.admin = null;
-    // Notify all peers to pause
-    const pause = JSON.stringify({ type: 'heartbeat', pos: 0, state: 'paused', t: Date.now() });
-    room.peers.forEach(peer => { if (peer.readyState === 1) peer.send(pause); });
-    console.log(`[!] Admin left room "${roomCode}" — peers paused`);
+
+    // Pause everyone immediately — that part should not wait for the grace window.
+    broadcastToPeers(room, { type: 'heartbeat', pos: 0, state: 'paused', t: Date.now() });
+    // ...and say why, so listeners can show "waiting for host" instead of going on
+    // looking healthily connected to a room that no longer has one.
+    broadcastToPeers(room, { type: 'host_status', present: false, graceMs: ADMIN_GRACE_MS });
+
+    if (ADMIN_GRACE_MS > 0) {
+      console.log(`[!] Admin left room "${roomCode}" — closing in ${ADMIN_GRACE_MS}ms unless they return`);
+      clearTimeout(room.closeTimer);
+      room.closeTimer = setTimeout(() => closeRoom(roomCode, 'host disconnected'), ADMIN_GRACE_MS);
+    } else {
+      closeRoom(roomCode, 'host disconnected');
+      return;
+    }
   } else {
     room.peers.delete(ws);
   }
   room.dirty = true;
 
   if (!room.admin && room.peers.size === 0) {
-    rooms.delete(roomCode);
+    clearTimeout(room.closeTimer);   // nothing left to close, and the timer would
+    rooms.delete(roomCode);          // otherwise hold this room object alive
     console.log(`[*] Room "${roomCode}" deleted (empty)`);
     return;
   }
@@ -217,6 +251,38 @@ const reportFlush = setInterval(() => {
     sendRoomSync(code);
   });
 }, REPORT_FLUSH_MS);
+
+function broadcastToPeers(room, obj) {
+  const raw = JSON.stringify(obj);
+  room.peers.forEach(peer => { if (peer.readyState === 1) peer.send(raw); });
+}
+
+// End a room and evict everyone in it. Listeners are told explicitly rather than
+// just being disconnected: every client reconnects automatically after a drop and
+// rejoins with the room code it remembers, so closing their sockets would have them
+// reappear seconds later and recreate the very room this is trying to remove.
+// room_closed is the signal to stop and forget the session, not to retry.
+function closeRoom(roomCode, reason) {
+  const room = rooms.get(roomCode);
+  if (!room) return;
+
+  clearTimeout(room.closeTimer);
+  room.closeTimer = null;
+
+  const notice = { type: 'room_closed', room: roomCode, reason };
+  broadcastToPeers(room, notice);
+  if (room.admin && room.admin.readyState === 1) send(room.admin, notice);
+
+  // Clear membership so a socket that stays open is genuinely in no room, rather
+  // than holding a reference to one that has been deleted.
+  room.peers.forEach(peer => { peer.meta.room = null; peer.meta.role = null; peer.meta.drift = null; });
+  if (room.admin) { room.admin.meta.room = null; room.admin.meta.role = null; }
+
+  room.peers.clear();
+  room.admin = null;
+  rooms.delete(roomCode);
+  console.log(`[*] Room "${roomCode}" closed (${reason})`);
+}
 
 function broadcastPeerCount(roomCode) {
   const room = rooms.get(roomCode);

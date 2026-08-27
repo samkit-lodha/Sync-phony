@@ -407,6 +407,103 @@ async function testPhase6() {
   } catch(e) { fail('room_sync is not broadcast to peers', e.message); }
 }
 
+// ─── Phase 7 — Room lifetime ─────────────────────────────────────────────────
+async function testPhase7() {
+  phase('Phase 7 — Room Lifetime');
+
+  let grace = 12000;
+  try { grace = (await httpGet(HEALTH_URL)).adminGraceMs ?? 12000; } catch {}
+  info(`server admin grace: ${grace}ms`);
+
+  try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'life-a', role:'admin' });
+    send(peer,  { type:'join', room:'life-a', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    const gone = waitFor(peer, m=>m.type==='host_status' && m.present===false, 3000);
+    close(admin);
+    await gone;
+    pass('Listener is told immediately when the host drops');
+    close(peer);
+  } catch(e) { fail('Listener is told immediately when the host drops', e.message); }
+  await sleep(200);
+
+  if (grace === 0) {
+    info('grace is 0 — skipping the return-within-grace check (there is no window)');
+  } else try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'life-b', role:'admin' });
+    send(peer,  { type:'join', room:'life-b', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    const gone = waitFor(peer, m=>m.type==='host_status' && m.present===false, 3000);
+    close(admin);
+    await gone;
+
+    // A dropped host that reconnects inside the window must NOT cost the room.
+    // Chrome can terminate an MV3 service worker at any time; if a flicker ended
+    // the session the whole audience would be ejected mid-performance.
+    const back  = waitFor(peer, m=>m.type==='host_status' && m.present===true, 3000);
+    const admin2 = await openWS();
+    send(admin2, { type:'join', room:'life-b', role:'admin' });
+    await waitFor(admin2, m=>m.type==='room_joined');
+    await back;
+    pass('Host returning within the grace window cancels the close');
+    close(admin2); close(peer);
+  } catch(e) { fail('Host returning within the grace window cancels the close', e.message); }
+  await sleep(200);
+
+  if (grace > 6000) {
+    info(`skipping the close-and-evict checks — grace is ${grace}ms`);
+    info('run: ADMIN_GRACE_MS=1500 node index.js   (then re-run this suite)');
+    return;
+  }
+
+  try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'life-c', role:'admin' });
+    send(peer,  { type:'join', room:'life-c', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    const closed = waitFor(peer, m=>m.type==='room_closed', grace + 3000);
+    close(admin);
+    const msg = await closed;
+    if (msg.room==='life-c' && msg.reason) pass('Listener receives room_closed once the host stays gone', msg.reason);
+    else fail('Listener receives room_closed once the host stays gone', JSON.stringify(msg));
+    close(peer);
+  } catch(e) { fail('Listener receives room_closed once the host stays gone', e.message); }
+  await sleep(300);
+
+  try {
+    const before = (await httpGet(HEALTH_URL)).rooms;
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'life-d', role:'admin' });
+    send(peer,  { type:'join', room:'life-d', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    // Prove the room actually existed first, or "it is gone afterwards" proves nothing.
+    const during = (await httpGet(HEALTH_URL)).rooms;
+    if (during !== before + 1) { fail('Room is deleted server-side after closing', `room never registered: ${before} -> ${during}`); close(admin); close(peer); return; }
+
+    const closed = waitFor(peer, m=>m.type==='room_closed', grace + 3000);
+    close(admin);
+    await closed;
+    await sleep(400);
+
+    // The peer's socket is still open. It must be in no room at all - not holding a
+    // reference to a deleted one - or it would still count as a listener.
+    const after = (await httpGet(HEALTH_URL)).rooms;
+    if (after === before) pass('Room is deleted server-side after closing', `rooms ${before} -> ${during} -> ${after}`);
+    else fail('Room is deleted server-side after closing', `rooms ${before} -> ${during} -> ${after}`);
+    close(peer);
+  } catch(e) { fail('Room is deleted server-side after closing', e.message); }
+}
+
 function printSummary() {
   const total  = results.length;
   const passed = results.filter(r=>r.ok).length;
@@ -432,6 +529,7 @@ async function main() {
   if (!up) { printSummary(); process.exit(1); }
   await testPhase2(); await testPhase3(); await testPhase4(); await testPhase5();
   await testPhase6();
+  await testPhase7();
   printSummary();
   process.exit(results.every(r=>r.ok) ? 0 : 1);
 }

@@ -612,7 +612,11 @@
   });
 
   // ── Leave ──
-  document.getElementById('btnLeave').addEventListener('click', () => {
+  document.getElementById('btnLeave').addEventListener('click', () => leaveSession());
+
+  // Shared by the Leave button and by the server closing the room, so the two can
+  // never fall out of step over what "left" means.
+  function leaveSession() {
     disconnect();
     endNudge();
     abortStart();
@@ -631,7 +635,7 @@
     lastResyncAt  = 0;
     lastSeekAt    = 0;
     playerOverlay.classList.remove('hidden');
-  });
+  }
 
   // ── Tap overlay — unlocks autoplay on mobile ──
   playerOverlay.addEventListener('click', () => {
@@ -914,6 +918,31 @@
 
       case 'heartbeat': {
         applyHeartbeat(msg);
+        break;
+      }
+
+      // The room is gone. Handle it explicitly: onclose reconnects after 3s and
+      // rejoins with the remembered room code, which would recreate the room the
+      // server just removed. disconnect() detaches that handler.
+      case 'room_closed': {
+        console.log('[Syncphony] Room closed:', msg.reason);
+        leaveSession();
+        setStatus('', 'Offline');
+        showError(msg.reason === 'host disconnected'
+          ? 'The host disconnected and the room was closed.'
+          : 'The room was closed.');
+        break;
+      }
+
+      // Host missing, room still held open for them.
+      case 'host_status': {
+        if (msg.present === false) {
+          setStatus('error', 'Host disconnected');
+          showSyncBar('paused', 'Host disconnected — waiting…', '');
+        } else {
+          setStatus('connected', 'Connected');
+          showSyncBar('waiting', 'Host reconnected', '');
+        }
         break;
       }
 

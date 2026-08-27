@@ -117,6 +117,28 @@ chrome.runtime.onMessage.addListener((msg) => {
       renderRoomSync(msg);
       break;
 
+    case 'room_closed':
+      showScreen('connect');
+      setStatus('error');
+      resetConnectBtn();
+      roomSync.classList.add('hidden');
+      syncList.textContent = '';
+      showError(msg.reason === 'host disconnected'
+        ? 'Host disconnected — the room was closed.'
+        : 'The room was closed.');
+      break;
+
+    // Host is missing but the room is still held open for them. Say so rather than
+    // continuing to present a healthy session.
+    case 'host_status':
+      if (msg.present === false) {
+        setStatus('connecting');
+        infoRole.textContent = '⚠️ Host disconnected';
+      } else {
+        setStatus('connected');
+      }
+      break;
+
     case 'connection_status':
       if (msg.status === 'disconnected') {
         showScreen('connect');

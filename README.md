@@ -77,7 +77,9 @@ Enter the same server URL, room code, and the YouTube video URL. Tap **Join Sess
 | Host pauses | All devices pause immediately |
 | Host buffers | All devices pause and wait |
 | Host seeks | All devices resync, back within 30ms in ~1s |
-| Host disconnects | All devices pause within 600ms |
+| Host disconnects | All devices pause within 600ms, and are told the host is missing |
+| Host stays gone | Room closes after a 10s grace window; listeners are evicted and reset |
+| Host returns within 10s | Room survives, listeners resume — a WiFi blip costs nothing |
 | Peer drifts < 30ms | In spec — nothing done |
 | Peer drifts 30–80ms | Playback rate trimmed proportionally, up to ±5% (inaudible) |
 | Peer drifts 80–300ms | One micro-seek, aimed ahead, then trimmed clean |
@@ -118,6 +120,37 @@ hearing a slap. Three things hold it, and all three are necessary:
    stutter; a small rate change is not.
 
 ---
+
+## Room lifetime
+
+A room exists to serve its host, so it ends when the host does. Listeners used to be
+left joined to a room that no longer had one — paused, but still reporting themselves
+connected, with no way to tell that the session was over.
+
+The host dropping does **not** end the room immediately. Chrome can terminate an MV3
+service worker at any moment, and a WiFi blip disconnects for a second or two; every
+client reconnects on its own within ~2s. Ending the session on each such flicker
+would eject an entire audience mid-performance and make everyone rejoin by hand —
+worse than the stale state it fixes. So:
+
+1. The host's socket drops. Listeners pause at once and are told the host is missing.
+2. The room is held for a grace window (10s by default).
+3. If the host returns, the close is cancelled and everyone carries on.
+4. If not, the room closes: listeners receive `room_closed`, reset to the join
+   screen, and the room is deleted server-side.
+
+Set the window with `ADMIN_GRACE_MS` — `0` tears the room down the instant the host
+drops.
+
+```bash
+ADMIN_GRACE_MS=0 npm start      # no grace window
+```
+
+Listeners are told explicitly rather than simply disconnected, and the reason is
+worth recording: every client reconnects automatically after a drop and rejoins with
+the room code it remembers. Closing their sockets would have them reappear seconds
+later and recreate the very room being removed. `room_closed` means stop and forget
+the session, not retry.
 
 ## Seeing the whole room
 
