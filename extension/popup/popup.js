@@ -20,6 +20,8 @@ const peerStatus      = $('peerStatus');
 const mobileShare     = $('mobileShare');
 const shareUrl        = $('shareUrl');
 const btnCopy         = $('btnCopy');
+const infoVideo       = $('infoVideo');
+const videoWarn       = $('videoWarn');
 const roomSync        = $('roomSync');
 const syncVerdict     = $('syncVerdict');
 const syncWorst       = $('syncWorst');
@@ -28,6 +30,7 @@ const syncList        = $('syncList');
 let selectedRole = 'admin';
 let currentServerUrl = '';
 let currentRoomCode  = '';
+let currentVideoId   = null;   // what the room is playing, per the host
 
 // ── Role picker ──
 [btnAdmin, btnPeer].forEach(btn => {
@@ -103,8 +106,7 @@ chrome.runtime.onMessage.addListener((msg) => {
         const httpUrl = currentServerUrl
           .replace('ws://', 'http://')
           .replace('wss://', 'https://');
-        const mobileUrl = `${httpUrl}?server=${encodeURIComponent(currentServerUrl)}&room=${encodeURIComponent(currentRoomCode)}`;
-        shareUrl.textContent = mobileUrl;
+        shareUrl.textContent = buildShareUrl();
         mobileShare.classList.remove('hidden');
       }
       break;
@@ -115,6 +117,14 @@ chrome.runtime.onMessage.addListener((msg) => {
 
     case 'room_sync':
       renderRoomSync(msg);
+      break;
+
+    case 'room_video':
+      currentVideoId = msg.videoId || null;
+      infoVideo.textContent = msg.title || msg.videoId || '—';
+      infoVideo.title = msg.title || '';
+      updateShareLink();
+      checkTabVideo();
       break;
 
     case 'room_closed':
@@ -187,8 +197,31 @@ chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
     // A popup opened mid-session has missed every broadcast so far — the worker
     // keeps the last one so it doesn't sit blank until the next flush.
     if (status.role === 'admin' && status.roomSync) renderRoomSync(status.roomSync);
+    if (status.roomVideo) {
+      currentVideoId = status.roomVideo.videoId || null;
+      infoVideo.textContent = status.roomVideo.title || currentVideoId || '—';
+      checkTabVideo();
+    }
   }
 });
+
+// A listener on a different video would sync to the host's position inside it —
+// right timeline, wrong piece. The badge says so on the page; this says so where
+// the user is actually looking.
+function checkTabVideo() {
+  if (!currentVideoId || selectedRole === 'admin') { videoWarn.classList.add('hidden'); return; }
+  chrome.tabs.query({ url: 'https://www.youtube.com/watch*' }, (tabs) => {
+    if (chrome.runtime.lastError || !tabs || !tabs.length) return;
+    const onRight = tabs.some(t => {
+      try { return new URL(t.url).searchParams.get('v') === currentVideoId; } catch { return false; }
+    });
+    videoWarn.classList.toggle('hidden', onRight);
+    if (!onRight) {
+      videoWarn.textContent = 'You are on a different video to the host — playback is held. ' +
+                              'Open the host\'s video to sync.';
+    }
+  });
+}
 
 // ── Room-wide sync health (admin only) ──
 // Each listener can only measure its own drift, so this is the only place the room
@@ -266,6 +299,22 @@ function renderRoomSync(msg) {
 }
 
 // ── Helpers ──
+// Carries the video too, so a phone opening this link has nothing left to type.
+function buildShareUrl() {
+  const httpUrl = currentServerUrl.replace('ws://', 'http://').replace('wss://', 'https://');
+  const p = new URLSearchParams();
+  p.set('server', currentServerUrl);
+  p.set('room', currentRoomCode);
+  if (currentVideoId) p.set('video', `https://www.youtube.com/watch?v=${currentVideoId}`);
+  return `${httpUrl}?${p.toString()}`;
+}
+
+function updateShareLink() {
+  if (currentServerUrl && currentRoomCode && !mobileShare.classList.contains('hidden')) {
+    shareUrl.textContent = buildShareUrl();
+  }
+}
+
 function showScreen(name) {
   screenConnect.classList.remove('active');
   screenConnected.classList.remove('active');

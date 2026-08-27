@@ -504,6 +504,106 @@ async function testPhase7() {
   } catch(e) { fail('Room is deleted server-side after closing', e.message); }
 }
 
+// ─── Phase 8 — Video identity ────────────────────────────────────────────────
+async function testPhase8() {
+  phase('Phase 8 — Video Identity');
+  const VID = 'dQw4w9WgXcQ', VID2 = 'oHg5SJYRHA0';
+
+  try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'vid-a', role:'admin' });
+    send(peer,  { type:'join', room:'vid-a', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    const got = waitFor(peer, m=>m.type==='room_video', 3000);
+    send(admin, { type:'video', videoId: VID, title: 'Test Track' });
+    const msg = await got;
+    if (msg.videoId===VID && msg.title==='Test Track') pass('Host video reaches listeners', msg.videoId);
+    else fail('Host video reaches listeners', JSON.stringify(msg));
+    close(admin); close(peer);
+  } catch(e) { fail('Host video reaches listeners', e.message); }
+  await sleep(200);
+
+  try {
+    // A listener joining mid-session must learn what is playing immediately, not
+    // whenever the host next happens to change video.
+    const admin = await openWS();
+    send(admin, { type:'join', room:'vid-b', role:'admin' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    send(admin, { type:'video', videoId: VID, title: 'Already Playing' });
+    await sleep(300);
+
+    const late = await openWS();
+    send(late, { type:'join', room:'vid-b', role:'peer' });
+    await waitFor(late, m=>m.type==='room_joined');
+    const msg = await waitFor(late, m=>m.type==='room_video', 3000);
+    if (msg.videoId===VID) pass('Late joiner is told the current video on join');
+    else fail('Late joiner is told the current video on join', JSON.stringify(msg));
+    close(admin); close(late);
+  } catch(e) { fail('Late joiner is told the current video on join', e.message); }
+  await sleep(200);
+
+  try {
+    // Only the host decides what the room is playing.
+    const admin = await openWS(), peer = await openWS(), peer2 = await openWS();
+    send(admin, { type:'join', room:'vid-c', role:'admin' });
+    send(peer,  { type:'join', room:'vid-c', role:'peer' });
+    send(peer2, { type:'join', room:'vid-c', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+    await waitFor(peer2, m=>m.type==='room_joined');
+
+    let leaked = false;
+    peer2.on('message', raw => { try { if (JSON.parse(raw).type==='room_video') leaked = true; } catch {} });
+    send(peer, { type:'video', videoId: VID2, title: 'Hijack' });
+    await sleep(600);
+    if (!leaked) pass('A listener cannot set the room video');
+    else fail('A listener cannot set the room video', 'peer-sent video was relayed');
+    close(admin); close(peer); close(peer2);
+  } catch(e) { fail('A listener cannot set the room video', e.message); }
+  await sleep(200);
+
+  try {
+    // The id is echoed to every listener and used to build a URL, so it is
+    // validated rather than trusted.
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'vid-d', role:'admin' });
+    send(peer,  { type:'join', room:'vid-d', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    let relayed = false;
+    peer.on('message', raw => { try { if (JSON.parse(raw).type==='room_video') relayed = true; } catch {} });
+    send(admin, { type:'video', videoId: '../../etc/passwd' });
+    send(admin, { type:'video', videoId: '<script>alert(1)</script>' });
+    send(admin, { type:'video', videoId: 42 });
+    send(admin, { type:'video' });
+    await sleep(600);
+    const h = await httpGet(HEALTH_URL);
+    if (!relayed && h.status==='ok') pass('Malformed video ids are rejected, not relayed');
+    else fail('Malformed video ids are rejected, not relayed', `relayed=${relayed}`);
+    close(admin); close(peer);
+  } catch(e) { fail('Malformed video ids are rejected, not relayed', e.message); }
+  await sleep(200);
+
+  try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'vid-e', role:'admin' });
+    send(peer,  { type:'join', room:'vid-e', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    send(admin, { type:'video', videoId: VID, title: 'First' });
+    await waitFor(peer, m=>m.type==='room_video' && m.videoId===VID, 3000);
+    const second = waitFor(peer, m=>m.type==='room_video' && m.videoId===VID2, 3000);
+    send(admin, { type:'video', videoId: VID2, title: 'Second' });
+    await second;
+    pass('Host changing video is pushed to the room');
+    close(admin); close(peer);
+  } catch(e) { fail('Host changing video is pushed to the room', e.message); }
+}
+
 function printSummary() {
   const total  = results.length;
   const passed = results.filter(r=>r.ok).length;
@@ -530,6 +630,7 @@ async function main() {
   await testPhase2(); await testPhase3(); await testPhase4(); await testPhase5();
   await testPhase6();
   await testPhase7();
+  await testPhase8();
   printSummary();
   process.exit(results.every(r=>r.ok) ? 0 : 1);
 }

@@ -86,6 +86,12 @@ input[type="text"]::placeholder { color: #555; }
 .sync-indicator { display: flex; align-items: center; justify-content: center; gap: 8px; color: #22c55e; font-size: 12px; font-weight: 500; }
 .sync-pulse { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; animation: pulse 1.2s ease-in-out infinite; }
 
+/* Wrong-video warning */
+.video-warn {
+  background: rgba(239,68,68,0.09); border: 1px solid rgba(239,68,68,0.35);
+  border-radius: 8px; padding: 9px 11px; font-size: 11px; line-height: 1.5; color: #fca5a5;
+}
+
 /* Room-wide sync health — admin only */
 .room-sync { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 8px; overflow: hidden; }
 .room-sync.ok    { border-color: rgba(34,197,94,0.35); }

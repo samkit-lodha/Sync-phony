@@ -31,6 +31,10 @@ let nextClientId = 1;
 // and only close if the host really does not come back. Set to 0 for immediate.
 const ADMIN_GRACE_MS = Number(process.env.ADMIN_GRACE_MS ?? 10000);
 
+// YouTube ids are 11 characters of an unreserved alphabet. Validated rather than
+// trusted: this string is echoed to every listener and used to build a URL.
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
 // ─── HTTP server ──────────────────────────────────────────────────────────────
 const http = createServer((req, res) => {
 
@@ -102,7 +106,7 @@ function handleMessage(ws, msg) {
       if (typeof msg.client === 'string') ws.meta.client = msg.client.slice(0, 16);
       removeFromRoom(ws);
 
-      if (!rooms.has(room)) rooms.set(room, { admin: null, peers: new Set(), dirty: false, closeTimer: null });
+      if (!rooms.has(room)) rooms.set(room, { admin: null, peers: new Set(), dirty: false, closeTimer: null, video: null });
       const r = rooms.get(room);
 
       if (role === 'admin') {
@@ -127,9 +131,34 @@ function handleMessage(ws, msg) {
       ws.meta.role = role;
 
       send(ws, { type: 'room_joined', room, role, peerCount: r.peers.size, id: ws.meta.id });
+      // A listener joining mid-session needs to know what is playing straight away,
+      // not whenever the host next happens to change video.
+      if (role !== 'admin' && r.video) send(ws, { type: 'room_video', ...r.video });
       broadcastPeerCount(room);
       r.dirty = true;
       console.log(`[*] Room "${room}" — admin: ${!!r.admin}, peers: ${r.peers.size}`);
+      break;
+    }
+
+    // The host saying what the room is playing. Until this existed the protocol
+    // described where in a video everyone was but never which video, so a listener
+    // on a different one synced happily to the host's position — right timeline,
+    // wrong piece, and nothing anywhere said so.
+    case 'video': {
+      if (ws.meta.role !== 'admin' || !ws.meta.room) return;
+      const room = rooms.get(ws.meta.room);
+      if (!room) return;
+
+      const videoId = typeof msg.videoId === 'string' && VIDEO_ID_RE.test(msg.videoId)
+        ? msg.videoId : null;
+      if (!videoId) return;
+
+      const title = typeof msg.title === 'string' ? msg.title.slice(0, 200) : null;
+      if (room.video && room.video.videoId === videoId && room.video.title === title) return;
+
+      room.video = { videoId, title };
+      broadcastToPeers(room, { type: 'room_video', videoId, title });
+      console.log(`[*] Room "${ws.meta.room}" video: ${videoId}${title ? ' — ' + title : ''}`);
       break;
     }
 

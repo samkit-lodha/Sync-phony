@@ -8,6 +8,7 @@ let roomCode = null;
 let peerCount = 0;
 let lastRoomSync = null;   // most recent room-wide report, for a popup opened later
 let hostPresent  = true;   // false while the host is missing but the room still stands
+let roomVideo    = null;   // { videoId, title } the room is playing, per the host
 let reconnectTimer = null;
 let heartbeatInterval = null;
 let clockSyncInterval = null;
@@ -68,6 +69,7 @@ function connect(url, code, r) {
 
 function disconnect() {
   lastRoomSync = null;
+  roomVideo    = null;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   clearInterval(heartbeatInterval);
   heartbeatInterval = null;
@@ -246,8 +248,18 @@ function handleMessage(msg) {
       disconnect();
       roomCode    = null;    // nothing to rejoin; the popup re-supplies it on Connect
       hostPresent = true;
+      roomVideo   = null;
       broadcastToTabs(notice);
       sendToPopup(notice);
+      break;
+    }
+
+    // What the room is playing. Sent to a listener on join and whenever the host
+    // navigates, so a late joiner is told immediately rather than after a change.
+    case 'room_video': {
+      roomVideo = { videoId: msg.videoId, title: msg.title || null };
+      broadcastToTabs({ type: 'room_video', ...roomVideo });
+      sendToPopup({ type: 'room_video', ...roomVideo });
       break;
     }
 
@@ -315,6 +327,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true });
       break;
 
+    // From the host's tab: the video it is on. Also cached, so a popup opened later
+    // and a tab injected later both learn it without waiting for the next change.
+    case 'video_changed': {
+      if (role === 'admin') {
+        roomVideo = { videoId: msg.videoId, title: msg.title || null };
+        send({ type: 'video', videoId: msg.videoId, title: msg.title });
+        sendToPopup({ type: 'room_video', ...roomVideo });
+      }
+      break;
+    }
+
     // From the content script: this tab's measured drift, on its way to the host.
     case 'drift_report': {
       if (role === 'peer') {
@@ -348,6 +371,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         clockConfident:   clockCommits >= 2,
         peerCount,
         hostPresent,
+        roomVideo,
         roomSync:         lastRoomSync
       });
       break;

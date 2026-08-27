@@ -447,6 +447,8 @@
   let lastSeekAt     = 0;
   let seekSettleUntil = 0;
   let lastDriftReport = 0;
+  let loadedVideoId   = null;   // what this phone actually has loaded
+  let roomVideoId     = null;   // what the host says the room is playing
   let startSettleUntil = 0;
 
   // Scheduled start
@@ -604,6 +606,7 @@
     roomCode  = room;
 
     // Load the YouTube embed
+    loadedVideoId = videoId;
     ytPlayer.src = `https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=0&controls=1&rel=0&modestbranding=1`;
 
     showScreen('player');
@@ -634,6 +637,8 @@
     breachSince   = 0;
     lastResyncAt  = 0;
     lastSeekAt    = 0;
+    loadedVideoId = null;
+    roomVideoId   = null;
     playerOverlay.classList.remove('hidden');
   }
 
@@ -946,6 +951,20 @@
         break;
       }
 
+      // What the room is playing, according to the host.
+      case 'room_video': {
+        roomVideoId = msg.videoId || null;
+        const ok = !loadedVideoId || !roomVideoId || roomVideoId === loadedVideoId;
+        console.log('[Syncphony] Room video:', roomVideoId, ok ? '(match)' : '(MISMATCH)');
+        if (!ok) {
+          ytCommand('pauseVideo');
+          showSyncBar('paused', 'Different video to the host', msg.title || roomVideoId);
+          showError('The host is playing a different video. Leave and rejoin with: ' +
+                    `https://www.youtube.com/watch?v=${roomVideoId}`);
+        }
+        break;
+      }
+
       case 'error': {
         showError(msg.message);
         break;
@@ -967,6 +986,16 @@
 
     // `t` is server time. Subtracting our offset puts it on this device's clock, so
     // hostT0 is the local instant that `pos` describes.
+    // Right timeline, wrong piece. Seeking this video to the host's position would
+    // be actively wrong rather than merely useless, so refuse and say so.
+    if (roomVideoId && loadedVideoId && roomVideoId !== loadedVideoId) {
+      abortStart(); endNudge(); breachSince = 0;
+      ytCommand('pauseVideo');
+      showSyncBar('paused', 'Different video to the host', 'playback held');
+      reportDrift(null, 'wrong-video');
+      return;
+    }
+
     const { pos, state, t } = msg;
     const hostT0      = t - clockOffsetNow();
     const expectedPos = pos + (state === 'playing' ? (Date.now() - hostT0) / 1000 : 0);

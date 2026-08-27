@@ -22,6 +22,9 @@
   let lastResyncAt    = 0;
   let lastSeekAt      = 0;
   let lastDriftReport = 0;
+  let reportedVideoId = null;   // last id this tab told the worker about (host)
+  let roomVideoId     = null;   // what the host says the room is playing (listener)
+  let lastHref        = '';
   let seekSettleUntil = 0;
   let startSettleUntil = 0;
 
@@ -145,10 +148,49 @@
     setRate(1.0);
   }
 
+  // ─── Video identity ───────────────────────────────────────────────────────
+  // The protocol used to say where in a video everyone was, but never WHICH video.
+  // A listener sitting on a different one therefore synced perfectly happily to the
+  // host's position — right timeline, wrong piece, and nothing anywhere said so.
+  function currentVideoId() {
+    try { return new URL(location.href).searchParams.get('v'); } catch { return null; }
+  }
+
+  function currentVideoTitle() {
+    const el = document.querySelector('#title h1 yt-formatted-string') ||
+               document.querySelector('h1.ytd-watch-metadata');
+    const t  = el && el.textContent.trim();
+    if (t) return t;
+    return document.title.replace(/\s*-\s*YouTube$/, '').trim() || null;
+  }
+
+  function reportVideo(force) {
+    const id = currentVideoId();
+    if (!id || (!force && id === reportedVideoId)) return;
+    reportedVideoId = id;
+    console.log('[Syncphony] Host video:', id, currentVideoTitle());
+    chrome.runtime.sendMessage({ type: 'video_changed', videoId: id, title: currentVideoTitle() });
+  }
+
+  // YouTube is a single-page app — navigating to another video never reloads the
+  // document, so a change has to be watched for rather than waited on. The event is
+  // the fast path; the href check in the state poller is the backstop for when
+  // YouTube renames it or stops firing it.
+  document.addEventListener('yt-navigate-finish', () => {
+    if (role === 'admin') setTimeout(() => reportVideo(), 300);
+  });
+
+  // A listener has no business syncing to a position in something it is not playing.
+  function videoMatches() {
+    if (!roomVideoId) return true;   // host has not said yet — do not block on it
+    return currentVideoId() === roomVideoId;
+  }
+
   function reportPlayerState() {
     const state = getState();
     const pos   = getPos();
     if (state === null) return;
+    if (location.href !== lastHref) { lastHref = location.href; reportVideo(); }
     // Stamp the clock at the same instant we read the position. The hop to the
     // background worker is async, so timestamping there would attribute the
     // messaging delay to playback and report a position slightly in the past.
@@ -177,6 +219,18 @@
       releaseTrim();
       pause();
     }, WATCHDOG_TIMEOUT);
+
+    // Right timeline, wrong piece. Seeking this video to the host's position would
+    // be actively wrong rather than merely useless, so refuse and say so.
+    if (!videoMatches()) {
+      abortStart();
+      releaseTrim();
+      breachSince = 0;
+      pause();
+      updateBadgeDrift(null, 'wrong video');
+      reportDrift(null, 'wrong-video');
+      return;
+    }
 
     // `t` is server time; `clockOffset` (serverTime - ourLocalTime) comes from the
     // background worker's NTP handshake. Subtracting it puts `t` on our own clock,
@@ -423,7 +477,20 @@
         role = msg.role;
         console.log('[Syncphony] Room joined as', role);
         showStatusBadge(role, true);
-        if (role === 'admin') waitForVideo(attachAdminListeners);
+        if (role === 'admin') {
+          waitForVideo(attachAdminListeners);
+          reportVideo(true);   // tell the room what we are on, before any heartbeat
+        }
+        break;
+
+      // What the room is playing, according to the host.
+      case 'room_video':
+        roomVideoId = msg.videoId || null;
+        if (role === 'peer') {
+          const ok = videoMatches();
+          console.log('[Syncphony] Room video:', msg.videoId, ok ? '(match)' : '(MISMATCH)');
+          if (!ok) { pause(); updateBadgeDrift(null, 'wrong video'); }
+        }
         break;
       case 'heartbeat':
         if (role === 'peer') applyHeartbeat(msg);
@@ -438,6 +505,8 @@
       case 'room_closed':
         console.log('[Syncphony] Room closed:', msg.reason);
         role = null;
+        roomVideoId = null;
+        reportedVideoId = null;
         showStatusBadge(null, false);
         clearInterval(statePoller);
         clearTimeout(watchdogTimer);

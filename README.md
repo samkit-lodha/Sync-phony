@@ -77,6 +77,8 @@ Enter the same server URL, room code, and the YouTube video URL. Tap **Join Sess
 | Host pauses | All devices pause immediately |
 | Host buffers | All devices pause and wait |
 | Host seeks | All devices resync, back within 30ms in ~1s |
+| Listener on a different video | Playback held and flagged — never synced to the wrong piece |
+| Host switches video | Every listener is told immediately |
 | Host disconnects | All devices pause within 600ms, and are told the host is missing |
 | Host stays gone | Room closes after a 10s grace window; listeners are evicted and reset |
 | Host returns within 10s | Room survives, listeners resume — a WiFi blip costs nothing |
@@ -120,6 +122,25 @@ hearing a slap. Three things hold it, and all three are necessary:
    stutter; a small rate change is not.
 
 ---
+
+## Video identity
+
+The protocol used to describe *where in a video* everyone was, but never *which
+video*. A listener sitting on a different one synced perfectly happily to the host's
+position — right timeline, wrong piece — and nothing anywhere said so.
+
+The host now reports what it is playing, on join and on every navigation (YouTube is
+a single-page app, so a change never reloads the document and has to be watched for).
+The server holds it per room and tells listeners, including anyone joining midway.
+
+A listener whose video does not match **holds playback and says so** rather than
+seeking into unrelated content. The extension flags it on the badge and in the popup;
+the mobile app shows the host's link so you can switch. The admin's share link now
+carries the video as well as the room, so a phone opening it has nothing left to type.
+
+Video ids are validated against `^[A-Za-z0-9_-]{11}$` server-side rather than
+trusted — the value is echoed to every listener and used to build a URL — and only
+the host can set one.
 
 ## Room lifetime
 
