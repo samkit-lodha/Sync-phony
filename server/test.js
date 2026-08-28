@@ -686,6 +686,171 @@ async function testPhase9() {
   } catch(e) { fail('Ready-but-not-playing is excluded from the sync verdict', e.message); }
 }
 
+// ─── Phase 10 — Presence ─────────────────────────────────────────────────────
+async function testPhase10() {
+  phase('Phase 10 — Presence');
+
+  let staleMs = 6000;
+  try { staleMs = (await httpGet(HEALTH_URL)).reportStaleMs ?? 6000; } catch {}
+  info(`server stale window: ${staleMs}ms`);
+
+  try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'pres-a', role:'admin' });
+    send(peer,  { type:'join', room:'pres-a', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    // A listener that navigates away takes its content script with it, so reports
+    // simply stop. Nothing "happens" to trigger a recount — which is exactly why the
+    // host used to sit looking at whatever the listener last said, forever.
+    send(peer, { type:'drift', ms:12, state:'playing', ready:true });
+    await waitFor(admin, m=>m.type==='room_sync' && m.ready===1, 4000);
+
+    const gone = await waitFor(
+      admin,
+      m => m.type==='room_sync' && m.listeners.some(l=>l.stale) && m.present===0,
+      staleMs + 5000
+    );
+    if (gone.total===1 && gone.present===0) pass('A silent listener goes stale without any message to trigger it');
+    else fail('A silent listener goes stale without any message to trigger it', JSON.stringify(gone));
+    close(admin); close(peer);
+  } catch(e) { fail('A silent listener goes stale without any message to trigger it', e.message); }
+  await sleep(300);
+
+  try {
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'pres-b', role:'admin' });
+    send(peer,  { type:'join', room:'pres-b', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    send(peer, { type:'drift', ms:null, state:'no-tab', ready:false });
+    const rs = await waitFor(admin, m=>m.type==='room_sync' && m.present===1, 4000);
+    if (rs.ready===0 && rs.blocked['no-tab']===1) pass('A listener with no video tab is reported, not merely absent');
+    else fail('A listener with no video tab is reported, not merely absent', JSON.stringify(rs));
+    close(admin); close(peer);
+  } catch(e) { fail('A listener with no video tab is reported, not merely absent', e.message); }
+  await sleep(200);
+
+  try {
+    // The roster is pushed on change, so an unchanging room must not stream updates.
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'pres-c', role:'admin' });
+    send(peer,  { type:'join', room:'pres-c', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+    send(peer, { type:'drift', ms:5, state:'playing', ready:true });
+    await waitFor(admin, m=>m.type==='room_sync' && m.ready===1, 4000);
+
+    let n = 0;
+    admin.on('message', raw => { try { if (JSON.parse(raw).type==='room_sync') n++; } catch {} });
+    for (let i=0;i<4;i++) { send(peer, { type:'drift', ms:5, state:'playing', ready:true }); await sleep(400); }
+    if (n <= 1) pass('An unchanged roster is not re-sent', `${n} update(s) in 1.6s`);
+    else fail('An unchanged roster is not re-sent', `${n} updates`);
+    close(admin); close(peer);
+  } catch(e) { fail('An unchanged roster is not re-sent', e.message); }
+}
+
+// ─── Phase 11 — Ending a room ────────────────────────────────────────────────
+async function testPhase11() {
+  phase('Phase 11 — Ending a Room');
+  const VID = 'dQw4w9WgXcQ';
+
+  try {
+    const admin = await openWS(), p1 = await openWS(), p2 = await openWS();
+    send(admin, { type:'join', room:'end-a', role:'admin' });
+    send(p1,    { type:'join', room:'end-a', role:'peer' });
+    send(p2,    { type:'join', room:'end-a', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(p1,    m=>m.type==='room_joined');
+    await waitFor(p2,    m=>m.type==='room_joined');
+
+    const c1 = waitFor(p1, m=>m.type==='room_closed', 3000);
+    const c2 = waitFor(p2, m=>m.type==='room_closed', 3000);
+    send(admin, { type:'close_room' });
+    const [r1] = await Promise.all([c1, c2]);
+    if (r1.reason === 'closed by host') pass('Host can end the room, evicting every listener', r1.reason);
+    else fail('Host can end the room, evicting every listener', JSON.stringify(r1));
+    close(admin); close(p1); close(p2);
+  } catch(e) { fail('Host can end the room, evicting every listener', e.message); }
+  await sleep(300);
+
+  try {
+    const before = (await httpGet(HEALTH_URL)).rooms;
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'end-b', role:'admin' });
+    send(peer,  { type:'join', room:'end-b', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+    const during = (await httpGet(HEALTH_URL)).rooms;
+
+    const closed = waitFor(peer, m=>m.type==='room_closed', 3000);
+    send(admin, { type:'close_room' });
+    await closed;
+    await sleep(400);
+
+    const after = (await httpGet(HEALTH_URL)).rooms;
+    if (during === before + 1 && after === before) pass('The room is gone from the server', `rooms ${before} -> ${during} -> ${after}`);
+    else fail('The room is gone from the server', `rooms ${before} -> ${during} -> ${after}`);
+    close(admin); close(peer);
+  } catch(e) { fail('The room is gone from the server', e.message); }
+  await sleep(300);
+
+  try {
+    // Reusing the code must not resurrect anything — no stale video, no ghost peers.
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'end-c', role:'admin' });
+    send(peer,  { type:'join', room:'end-c', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+    send(admin, { type:'video', videoId: VID, title: 'Old Session' });
+    await waitFor(peer, m=>m.type==='room_video', 3000);
+
+    const closed = waitFor(peer, m=>m.type==='room_closed', 3000);
+    send(admin, { type:'close_room' });
+    await closed;
+    close(admin); close(peer);
+    await sleep(400);
+
+    const admin2 = await openWS();
+    const joined = waitFor(admin2, m=>m.type==='room_joined', 3000);
+    send(admin2, { type:'join', room:'end-c', role:'admin' });
+    const j = await joined;
+
+    // A fresh room: nobody in it, and no video carried over from last time.
+    let stale = false;
+    admin2.on('message', raw => { try { if (JSON.parse(raw).type==='room_video') stale = true; } catch {} });
+    const p2 = await openWS();
+    const pv = waitFor(p2, m=>m.type==='room_video', 1200).then(()=>true).catch(()=>false);
+    send(p2, { type:'join', room:'end-c', role:'peer' });
+    const carried = await pv;
+
+    if (j.peerCount === 0 && !carried) pass('Reusing the code builds a new room, not the old one');
+    else fail('Reusing the code builds a new room, not the old one', `peers=${j.peerCount} videoCarried=${carried}`);
+    close(admin2); close(p2);
+  } catch(e) { fail('Reusing the code builds a new room, not the old one', e.message); }
+  await sleep(200);
+
+  try {
+    // Ending the session is the host's alone.
+    const admin = await openWS(), peer = await openWS();
+    send(admin, { type:'join', room:'end-d', role:'admin' });
+    send(peer,  { type:'join', room:'end-d', role:'peer' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    await waitFor(peer,  m=>m.type==='room_joined');
+
+    let closedWrongly = false;
+    peer.on('message', raw => { try { if (JSON.parse(raw).type==='room_closed') closedWrongly = true; } catch {} });
+    send(peer, { type:'close_room' });
+    await sleep(700);
+    const h = await httpGet(HEALTH_URL);
+    if (!closedWrongly && h.status==='ok') pass('A listener cannot end the room');
+    else fail('A listener cannot end the room', `closed=${closedWrongly}`);
+    close(admin); close(peer);
+  } catch(e) { fail('A listener cannot end the room', e.message); }
+}
+
 function printSummary() {
   const total  = results.length;
   const passed = results.filter(r=>r.ok).length;
@@ -714,6 +879,8 @@ async function main() {
   await testPhase7();
   await testPhase8();
   await testPhase9();
+  await testPhase10();
+  await testPhase11();
   printSummary();
   process.exit(results.every(r=>r.ok) ? 0 : 1);
 }

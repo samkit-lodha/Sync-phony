@@ -142,6 +142,84 @@ Video ids are validated against `^[A-Za-z0-9_-]{11}$` server-side rather than
 trusted — the value is echoed to every listener and used to build a URL — and only
 the host can set one.
 
+## Staying on the room's video
+
+A listener's badge carries a **🔒 following / 🔓 browsing** toggle, mirrored by a
+checkbox in the popup. While it is on, wandering off the room's video is treated as
+an accident and corrected; turning it off says otherwise.
+
+Being pulled back is announced rather than done silently:
+
+```
+Returning to the room's video in 5…      [Stay here]
+```
+
+**Stay here** turns following off for the session and dismisses the countdown — the
+consent we could not ask for in advance, captured at the only moment the listener
+actually knows the answer. Turning it back on takes them straight to the room's
+video, so it doubles as a resync button.
+
+Not everything gets a countdown. **Joining** on the wrong video and the **host
+switching** are immediate: neither interrupts a decision in progress, and making
+someone wait five seconds for a switch they opted into would just be odd. Nothing is
+enforced while the host is paused or off-video, or when another tab is already on the
+room's video — that listener is still in sync, and their second tab is their own
+business.
+
+After three pull-backs in two minutes it gives up and says so. Someone who keeps
+leaving means it, and a correction that cannot be escaped is not a correction.
+
+The toggle is **session state and deliberately not persisted**. Unchecking it is a
+decision about right now; storing it would turn one moment's convenience into a
+permanent setting that silently stops a listener following weeks later, with nothing
+on screen to explain why. The host's roster distinguishes the two cases:
+*browsing (opted out)* is a choice, *WRONG VIDEO* is an accident.
+
+None of this applies to phones — there are no tabs to police and no navigation to
+undo.
+
+## Presence
+
+A listener who navigates to YouTube's home page, or off YouTube entirely, takes the
+content script with them — the thing that reports readiness stops existing. The
+service worker outlives any page, so it reports on their behalf: with no video tab
+open it sends `no-tab`, and the host sees *left the video* rather than an ambiguous
+silence. It speaks only when there is no watch tab; while one exists the content
+script owns reporting, and two reporters would fight over the same slot.
+
+The roster is pushed to the host when it **changes**, compared against the last one
+sent, rather than when some listener happens to speak. That distinction matters more
+than it sounds: going silent is the state change the host most needs to see, and
+silence sets no flag. Under the previous dirty-flag approach a listener who closed
+their tab sat on the roster as "playing" indefinitely — staleness was computed
+correctly, inside a function nothing called any more.
+
+`REPORT_STALE_MS` sets how long a report stays current (6s default); the suite reads
+it from `/health` so the timing tests adapt.
+
+## Following the host
+
+Listeners are moved onto whatever the host is playing rather than being told to go
+and open it. On a laptop the extension navigates the tab; on a phone the player is
+cued to the new video. The mobile join form's video field is optional as a result —
+leave it blank and you are loaded onto whatever the room is playing.
+
+Two limits keep this from being hostile. It fires on a **host-driven change**, never
+continuously: a listener who navigates away deliberately is shown the warning and
+left alone, rather than dragged back mid-click. And it **gives up** after a couple of
+attempts, so a video that will not load — removed, region-locked, age-gated — cannot
+put a tab in a redirect loop. Listeners can switch it off entirely in the popup.
+
+On mobile this is done with `cueVideoById`, never by changing `iframe.src`. A src
+change builds a new document, and the autoplay unlock belongs to the document the
+user gestured at — so switching video that way would silently send every listener
+back to tapping the overlay again. Cueing keeps the document, keeps the unlock, and
+loads without playing, which is what a room waiting on its host wants.
+
+One consequence worth knowing: `onReady` fires once per document, so it says nothing
+about a video cued later. Per-video readiness comes from the player's own state
+instead, which is reset on every cue.
+
 ## Readiness
 
 Before a piece starts, the useful question is not who is in sync but who is *able to
@@ -163,6 +241,15 @@ which is exactly the moment the roster matters most: everyone loading a new piec
 nobody playing yet.
 
 ## Room lifetime
+
+The host can end a session outright — **End session for everyone** in the popup,
+behind a tap-again confirm since it is not undoable and it affects other people.
+Every listener is evicted, the room is deleted, and joining the same code afterwards
+builds a genuinely new room rather than rejoining a half-remembered one with the last
+session's video still set on it.
+
+That is the deliberate case. The rest of this is about the host *leaving*, which is
+provisional by comparison.
 
 A room exists to serve its host, so it ends when the host does. Listeners used to be
 left joined to a room that no longer had one — paused, but still reporting themselves

@@ -9,9 +9,187 @@ let peerCount = 0;
 let lastRoomSync = null;   // most recent room-wide report, for a popup opened later
 let hostPresent  = true;   // false while the host is missing but the room still stands
 let roomVideo    = null;   // { videoId, title } the room is playing, per the host
+
+// ─── Auto-follow ────────────────────────────────────────────────────────────
+// Following the host is the whole point of joining, so a listener's tab is moved
+// to whatever the host is playing. Two limits keep that from being hostile:
+//
+//   It fires on a HOST-DRIVEN CHANGE, never continuously. A listener who wanders
+//   off deliberately is shown the warning and left alone rather than being dragged
+//   back mid-click, which would be a fight nobody can win.
+//
+//   It gives up rather than retrying forever. A video that will not load — removed,
+//   region-locked, age-gated — would otherwise put the tab in a redirect loop.
+// Declared up here rather than beside broadcastToTabs: followRoomVideo uses it,
+// and a const referenced above its declaration is a temporal-dead-zone trap for
+// whoever calls that function earlier than events currently do.
+const WATCH_URL_RE    = /^https:\/\/www\.youtube\.com\/watch/;
+// Injection is a fallback for a tab whose script has not started yet. It is tried
+// on every failed broadcast, and broadcasts run ten times a second — so during the
+// second or so a page takes to load it would fire again and again.
+const INJECT_COOLDOWN = 3000;
+const injectedAt      = new Map();
+const FOLLOW_COOLDOWN = 4000;
+const FOLLOW_MAX      = 2;
+// Give up after this many pull-backs in this window. Someone who keeps leaving
+// means it; continuing to drag them back is a fight we should lose gracefully.
+const PULLBACK_MAX    = 3;
+const PULLBACK_WINDOW = 120000;
+
+// Session state, deliberately NOT persisted. Unchecking it is a decision about
+// right now — "let me go and look at something" — and storing it would turn one
+// moment's convenience into a permanent setting that silently stops a listener
+// following weeks later, with nothing on screen to explain why.
+let autoFollow        = true;
+let lastFollowedId    = null;
+let followAttempts    = 0;
+let lastFollowAt      = 0;
+let pullBackTimes     = [];
+
+// A listener has sat on the wrong video for the countdown without cancelling, so
+// bring them back — unless they have done this enough times that they clearly mean
+// it, in which case stop and say so rather than pulling forever.
+let lastPullbackAt = 0;
+
+function pullBackNow() {
+  if (role !== 'peer' || !autoFollow) return;
+  const now = Date.now();
+  // Several requests for one departure are a symptom, not an instruction: they
+  // should not each count against the give-up limit.
+  if (now - lastPullbackAt < 3000) return;
+  lastPullbackAt = now;
+  pullBackTimes = pullBackTimes.filter(t => now - t < PULLBACK_WINDOW);
+
+  if (pullBackTimes.length >= PULLBACK_MAX) {
+    console.log('[Syncphony] Too many pull-backs — leaving the listener where they are');
+    setAutoFollow(false, 'gave-up');
+    return;
+  }
+
+  pullBackTimes.push(now);
+  console.log(`[Syncphony] Pull-back ${pullBackTimes.length} of ${PULLBACK_MAX} ` +
+              `(within ${PULLBACK_WINDOW / 1000}s)`);
+  followAttempts = 0;
+  lastFollowAt   = 0;
+  followRoomVideo();
+}
+
+function setAutoFollow(value, reason) {
+  autoFollow = value !== false;
+  const msg = { type: 'follow_mode', autoFollow, reason: reason || null };
+  broadcastToTabs(msg);
+  sendToPopup(msg);
+  if (autoFollow) {
+    pullBackTimes  = [];
+    lastPullbackAt = 0;
+    followAttempts = 0;
+    lastFollowAt   = 0;
+    followRoomVideo();   // re-checking is itself a request to be taken back
+  }
+}
+
+// ─── Presence ───────────────────────────────────────────────────────────────
+// A listener who navigates to YouTube's home page, or off YouTube entirely, takes
+// the content script with them — so the thing that reports readiness simply stops
+// existing, and the host is left looking at whatever it last said. The worker
+// outlives any page, so it reports on their behalf. It speaks only when there is no
+// watch tab: while one exists, the content script owns reporting and two reporters
+// would fight over the same slot.
+const PRESENCE_MS = 2000;
+// A content script reports at least every ~2s while it is alive. If we have heard
+// from one more recently than this, it owns the slot and we say nothing.
+const CONTENT_QUIET_MS = 4000;
+let presenceTimer = null;
+let lastContentReportAt = 0;
+
+function startPresenceWatch() {
+  clearInterval(presenceTimer);
+  presenceTimer = setInterval(() => {
+    if (role !== 'peer' || !ws || ws.readyState !== WebSocket.OPEN) return;
+    // Arbitrate on who has actually spoken, not on what the tab list looks like.
+    // The tab query races with navigation and with multiple windows, so using it
+    // alone had both reporters writing to the same slot on the server — the host
+    // saw the state flip between whatever the page said and 'no-tab'.
+    if (Date.now() - lastContentReportAt < CONTENT_QUIET_MS) return;
+
+    chrome.tabs.query({ url: 'https://www.youtube.com/watch*' }, (tabs) => {
+      if (chrome.runtime.lastError) return;
+      if (tabs && tabs.length) return;   // a page is there and may yet report
+      send({ type: 'drift', ms: null, state: 'no-tab', ready: false });
+    });
+  }, PRESENCE_MS);
+}
+
+function stopPresenceWatch() {
+  clearInterval(presenceTimer);
+  presenceTimer = null;
+  lastContentReportAt = 0;
+}
+
+function videoIdOf(url) {
+  try { return new URL(url).searchParams.get('v'); } catch { return null; }
+}
+
+function followRoomVideo() {
+  if (role !== 'peer' || !autoFollow) return;
+  if (!roomVideo || !roomVideo.videoId) return;
+  if (Date.now() - lastFollowAt < FOLLOW_COOLDOWN) return;
+
+  const wanted = roomVideo.videoId;
+  // Any YouTube tab, not only watch pages: a listener sitting on the home page with
+  // the miniplayer running is still in the session, and should be navigated rather
+  // than have a second tab opened alongside the one they are using.
+  chrome.tabs.query({ url: 'https://www.youtube.com/*' }, (tabs) => {
+    if (chrome.runtime.lastError) return;
+    if (tabs.some(t => videoIdOf(t.url) === wanted)) { followAttempts = 0; return; }
+    if (followAttempts >= FOLLOW_MAX) return;
+
+    followAttempts++;
+    lastFollowAt = Date.now();
+    const url = `https://www.youtube.com/watch?v=${wanted}`;
+    // The tab we are about to move is, for a moment, still on the wrong video and
+    // would start its own "returning in 5…" countdown. Tell it not to bother.
+    broadcastToTabs({ type: 'follow_starting', videoId: wanted });
+
+    // Move one tab, not every YouTube tab the listener happens to have open.
+    // Prefer one already on a watch page — that is the one in the session.
+    const target = tabs.find(t => t.active && WATCH_URL_RE.test(t.url || ''))
+                || tabs.find(t => WATCH_URL_RE.test(t.url || ''))
+                || tabs.find(t => t.active)
+                || tabs[0];
+    if (target) chrome.tabs.update(target.id, { url });
+    else chrome.tabs.create({ url, active: false });
+    console.log('[Syncphony] Following host to', wanted,
+                `(navigation try ${followAttempts} of ${FOLLOW_MAX})`);
+  });
+}
 let reconnectTimer = null;
 let heartbeatInterval = null;
 let clockSyncInterval = null;
+
+// ─── Session persistence ────────────────────────────────────────────────────
+// An MV3 service worker is terminated whenever Chrome decides it is idle, taking
+// every module-level variable and every pending setTimeout with it. Once the server
+// goes away the socket closes, the worker goes quiet, Chrome kills it — and the
+// reconnect that was supposed to happen in two seconds never runs, in a worker that
+// no longer exists. The session is therefore written down, and a revived worker
+// picks it back up. Waking is not a problem in practice: both roles have a content
+// script messaging the worker every second or faster.
+function saveSession() {
+  chrome.storage.local.set({ session: { serverUrl, roomCode, role, active: !!role } });
+}
+
+function clearSession() {
+  chrome.storage.local.set({ session: { active: false } });
+}
+
+chrome.storage.local.get(['session'], (d) => {
+  const sess = d && d.session;
+  if (!sess || !sess.active || !sess.serverUrl || !sess.roomCode || !sess.role) return;
+  if (ws) return;                       // already connected in this worker's lifetime
+  console.log('[Syncphony] Reviving session from storage:', sess.roomCode, sess.role);
+  connect(sess.serverUrl, sess.roomCode, sess.role);
+});
 
 // ─── Connect ────────────────────────────────────────────────────────────────
 function connect(url, code, r) {
@@ -23,6 +201,18 @@ function connect(url, code, r) {
   roomCode  = code;
   role      = r;
 
+  // Joining is itself a reason to check we are on the room's video, so forget what
+  // was followed previously. Without this, a worker that had already followed video
+  // X would skip the follow on joining a room playing X — the "has it changed?" test
+  // was comparing against a decision made in an entirely different session.
+  lastFollowedId = null;
+  followAttempts = 0;
+  lastFollowAt   = 0;
+  pullBackTimes  = [];
+  lastPullbackAt = 0;
+  autoFollow     = true;   // every session starts following; see the note above
+
+  saveSession();
   console.log('[Syncphony] Connecting to', url);
   if (ws) { ws.onclose = null; ws.close(); }
   ws = new WebSocket(url);
@@ -43,7 +233,7 @@ function connect(url, code, r) {
     CLOCK_ACQUIRE.forEach(d => setTimeout(syncClock, d));
     clearInterval(clockSyncInterval);   // reconnects would otherwise stack these up
     clockSyncInterval = setInterval(syncClock, CLOCK_SYNC_INTERVAL);
-    broadcastToTabs({ type: 'connection_status', status: 'connected', role });
+    notifyStatus('connected');
   };
 
   ws.onmessage = (event) => {
@@ -58,7 +248,7 @@ function connect(url, code, r) {
 
   ws.onclose = (e) => {
     console.log('[Syncphony] WS closed (code:', e.code, ') reconnecting in 2s');
-    broadcastToTabs({ type: 'connection_status', status: 'disconnected' });
+    notifyStatus('disconnected');
     clearInterval(heartbeatInterval);
     heartbeatInterval = null;
     clearInterval(clockSyncInterval);
@@ -68,6 +258,9 @@ function connect(url, code, r) {
 }
 
 function disconnect() {
+  clearSession();
+  lastFollowedId = null;
+  stopPresenceWatch();
   lastRoomSync = null;
   roomVideo    = null;
   if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -77,7 +270,7 @@ function disconnect() {
   clockSyncInterval = null;
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   role = null;
-  broadcastToTabs({ type: 'connection_status', status: 'disconnected' });
+  notifyStatus('disconnected');
 }
 
 function send(obj) {
@@ -227,6 +420,7 @@ function handleMessage(msg) {
       broadcastToTabs(roomMsg);
       sendToPopup(roomMsg);           // ← also tell the popup directly
       if (role === 'admin') startAdminHeartbeat();
+      else startPresenceWatch();
       break;
     }
 
@@ -249,6 +443,8 @@ function handleMessage(msg) {
       roomCode    = null;    // nothing to rejoin; the popup re-supplies it on Connect
       hostPresent = true;
       roomVideo   = null;
+      lastFollowedId = null;
+      stopPresenceWatch();
       broadcastToTabs(notice);
       sendToPopup(notice);
       break;
@@ -260,6 +456,14 @@ function handleMessage(msg) {
       roomVideo = { videoId: msg.videoId, title: msg.title || null };
       broadcastToTabs({ type: 'room_video', ...roomVideo });
       sendToPopup({ type: 'room_video', ...roomVideo });
+      // A new video from the host is the event worth acting on. Reset the attempt
+      // count with it, so giving up on one video never blocks following the next.
+      if (roomVideo.videoId !== lastFollowedId) {
+        lastFollowedId = roomVideo.videoId;
+        followAttempts = 0;
+        lastFollowAt   = 0;
+        followRoomVideo();
+      }
       break;
     }
 
@@ -340,6 +544,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     // From the content script: this tab's measured drift, on its way to the host.
     case 'drift_report': {
+      lastContentReportAt = Date.now();   // a page is alive and owns the slot
       if (role === 'peer') {
         send({ type: 'drift', ms: msg.ms, state: msg.state, ready: msg.ready });
       }
@@ -360,6 +565,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       break;
     }
 
+    // Listener-side opt-out: this moves someone's browser on a remote signal, so it
+    // has to be declinable.
+    case 'set_auto_follow': {
+      setAutoFollow(msg.value, msg.reason);
+      sendResponse({ ok: true, autoFollow });
+      break;
+    }
+
+    // A content script's countdown ran out without being cancelled.
+    case 'pullback_due': {
+      pullBackNow();
+      break;
+    }
+
+    // A listener asking to be taken to the host's video now, cooldown and all.
+    case 'follow_now': {
+      followAttempts = 0;
+      lastFollowAt   = 0;
+      followRoomVideo();
+      sendResponse({ ok: true });
+      break;
+    }
+
+    // Host ending the session for everyone. The server answers with room_closed,
+    // which tears this end down through the same path as any other close; the
+    // timeout is only there so a lost socket cannot leave the popup stuck.
+    case 'close_room': {
+      if (role === 'admin') {
+        send({ type: 'close_room' });
+        setTimeout(() => { if (ws && ws.readyState === WebSocket.OPEN) disconnect(); }, 1500);
+      }
+      sendResponse({ ok: true });
+      break;
+    }
+
     case 'get_status':
       sendResponse({
         connected:   ws && ws.readyState === WebSocket.OPEN,
@@ -372,22 +612,38 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         peerCount,
         hostPresent,
         roomVideo,
+        autoFollow,
         roomSync:         lastRoomSync
       });
       break;
   }
-  return true;
+  // Every case that answers does so synchronously, so the channel can close with
+  // the handler. Returning true promised an asynchronous reply that never came for
+  // the fire-and-forget messages — player_state, drift_report, video_changed — and
+  // Chrome logged "message channel closed before a response was received" for each,
+  // ten times a second.
+  return false;
 });
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 function broadcastToTabs(msg) {
-  chrome.tabs.query({ url: 'https://www.youtube.com/watch*' }, async (tabs) => {
+  // Deliberately every YouTube tab, not only /watch* ones. A session survives
+  // navigating to the home page — the content script is still there and, in the
+  // miniplayer, still playing — but the tab stops matching /watch*, so scoping the
+  // query that way silently cut off a live listener. It kept playing while receiving
+  // nothing, and its own watchdog concluded the HOST had stopped.
+  chrome.tabs.query({ url: 'https://www.youtube.com/*' }, async (tabs) => {
     for (const tab of tabs) {
       try {
         // Try sending directly first
         await chrome.tabs.sendMessage(tab.id, msg);
       } catch {
-        // Content script not present — inject it then retry
+        // No content script listening. Only inject where the manifest says it
+        // belongs: a home page that never had one is not part of the session, and
+        // injecting there would attach us to whatever preview happens to be playing.
+        if (!WATCH_URL_RE.test(tab.url || '')) continue;
+        if (Date.now() - (injectedAt.get(tab.id) || 0) < INJECT_COOLDOWN) continue;
+        injectedAt.set(tab.id, Date.now());
         try {
           await chrome.scripting.executeScript({
             target: { tabId: tab.id },
@@ -402,6 +658,15 @@ function broadcastToTabs(msg) {
       }
     }
   });
+}
+
+// Both audiences, always. The popup used to be told about joins and drift but never
+// about the connection dropping, so an open popup went on showing a green dot and a
+// live session after the server had gone away.
+function notifyStatus(status) {
+  const msg = { type: 'connection_status', status, role };
+  broadcastToTabs(msg);
+  sendToPopup(msg);
 }
 
 function sendToPopup(msg) {

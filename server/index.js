@@ -18,7 +18,7 @@ const rooms = new Map();
 // Peers report upstream; the server aggregates and tells the admin only.
 const SYNC_TARGET_MS = 30;      // the bound the whole system is built around
 const REPORT_FLUSH_MS = 1000;   // aggregate and send at most this often, per room
-const REPORT_STALE_MS = 6000;   // a report older than this describes nothing current
+const REPORT_STALE_MS = Number(process.env.REPORT_STALE_MS ?? 6000);   // older than this describes nothing current
 let nextClientId = 1;
 
 // ─── Room lifetime ────────────────────────────────────────────────────────────
@@ -43,7 +43,7 @@ const http = createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'ok', rooms: rooms.size, uptime: process.uptime(),
-      adminGraceMs: ADMIN_GRACE_MS,
+      adminGraceMs: ADMIN_GRACE_MS, reportStaleMs: REPORT_STALE_MS,
     }));
     return;
   }
@@ -106,7 +106,7 @@ function handleMessage(ws, msg) {
       if (typeof msg.client === 'string') ws.meta.client = msg.client.slice(0, 16);
       removeFromRoom(ws);
 
-      if (!rooms.has(room)) rooms.set(room, { admin: null, peers: new Set(), dirty: false, closeTimer: null, video: null });
+      if (!rooms.has(room)) rooms.set(room, { admin: null, peers: new Set(), closeTimer: null, video: null, lastSyncJson: null });
       const r = rooms.get(room);
 
       if (role === 'admin') {
@@ -135,7 +135,7 @@ function handleMessage(ws, msg) {
       // not whenever the host next happens to change video.
       if (role !== 'admin' && r.video) send(ws, { type: 'room_video', ...r.video });
       broadcastPeerCount(room);
-      r.dirty = true;
+      r.lastSyncJson = null;   // a new admin gets the roster in full
       console.log(`[*] Room "${room}" — admin: ${!!r.admin}, peers: ${r.peers.size}`);
       break;
     }
@@ -162,6 +162,19 @@ function handleMessage(ws, msg) {
       break;
     }
 
+    // The host ending the session outright, as opposed to merely disconnecting.
+    // Leaving is provisional — the room is held in case they come straight back;
+    // this is not. Everyone is evicted and the room ceases to exist, so joining the
+    // same code afterwards builds a genuinely new room rather than rejoining a
+    // half-remembered one with someone else's video still set on it.
+    case 'close_room': {
+      if (ws.meta.role !== 'admin' || !ws.meta.room) return;
+      const room = rooms.get(ws.meta.room);
+      if (!room || room.admin !== ws) return;   // only the room's own host
+      closeRoom(ws.meta.room, 'closed by host');
+      break;
+    }
+
     // A listener telling us how far off it is. Cheap: one message every ~2s per
     // listener, and it never goes anywhere except to that room's admin.
     case 'drift': {
@@ -180,7 +193,6 @@ function handleMessage(ws, msg) {
         ready: msg.ready === true,
         at:    Date.now(),
       };
-      room.dirty = true;
       break;
     }
 
@@ -226,7 +238,6 @@ function removeFromRoom(ws) {
   } else {
     room.peers.delete(ws);
   }
-  room.dirty = true;
 
   if (!room.admin && room.peers.size === 0) {
     clearTimeout(room.closeTimer);   // nothing left to close, and the timer would
@@ -273,7 +284,7 @@ function sendRoomSync(roomCode) {
     ? live.reduce((m, l) => (Math.abs(l.ms) > Math.abs(m) ? l.ms : m), 0)
     : null;
 
-  send(room.admin, {
+  const payload = {
     type:      'room_sync',
     listeners,
     total:     listeners.length,
@@ -285,15 +296,23 @@ function sendRoomSync(roomCode) {
     ready:     readyN,
     allReady:  present.length > 0 && readyN === present.length,
     blocked,
-  });
+  };
+
+  // Compare rather than track a dirty flag. A listener going SILENT is the state
+  // change that matters most here, and silence sets no flag — which is exactly why
+  // a listener who closed the tab sat on the host's roster as "playing" forever.
+  // Staleness was computed correctly, in a function nothing called any more.
+  const json = JSON.stringify(payload);
+  if (json === room.lastSyncJson) return;
+  room.lastSyncJson = json;
+  room.admin.send(json);
 }
 
 // One timer for every room rather than one per listener report: N listeners each
 // reporting would otherwise fan out into N sends to the admin.
 const reportFlush = setInterval(() => {
   rooms.forEach((room, code) => {
-    if (!room.dirty) return;
-    room.dirty = false;
+    if (!room.admin || room.admin.readyState !== 1) return;
     sendRoomSync(code);
   });
 }, REPORT_FLUSH_MS);

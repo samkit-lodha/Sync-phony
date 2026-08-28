@@ -91,8 +91,13 @@
           <div class="sync-pulse"></div>
           <span>Syncing to host…</span>
         </div>
+        <label class="follow-toggle">
+          <input type="checkbox" id="chkAutoFollow" checked />
+          <span>Stay on the room's video</span>
+        </label>
       </div>
       <button class="btn-secondary" id="btnDisconnect">Disconnect</button>
+      <button class="btn-danger hidden" id="btnCloseRoom">End session for everyone</button>
     </div>
   </div>
   <script src="popup.js"></script>

@@ -348,9 +348,9 @@
     </div>
 
     <div class="field">
-      <label>YouTube Video URL</label>
-      <input type="url" id="videoUrl" placeholder="https://youtube.com/watch?v=..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
-      <small style="color:var(--muted);font-size:12px;margin-top:2px">Paste the same video the host is playing</small>
+      <label>YouTube Video URL <span style="text-transform:none;opacity:0.6">— optional</span></label>
+      <input type="url" id="videoUrl" placeholder="Leave blank to use the host's video" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+      <small style="color:var(--muted);font-size:12px;margin-top:2px">Leave this empty and you will be loaded onto whatever the host is playing</small>
     </div>
 
     <div class="error-box" id="errorBox"></div>
@@ -386,7 +386,7 @@
             <polygon points="6,3 20,12 6,21" fill="#f97316"/>
           </svg>
         </div>
-        <p>Tap to join audio</p>
+        <p id="overlayHint">Tap to join audio</p>
         <small>Connects your headphones to the session</small>
       </div>
     </div>
@@ -448,6 +448,7 @@
   let seekSettleUntil = 0;
   let lastDriftReport = 0;
   let loadedVideoId   = null;   // what this phone actually has loaded
+  let playerDocLoaded = false;  // the iframe has a document (src has been set once)
   let roomVideoId     = null;   // what the host says the room is playing
   let lastReportedState = null;
   let lastReportedReady = null;
@@ -596,10 +597,14 @@
 
     if (!server) return showError('Please enter the server URL.');
     if (!room)   return showError('Please enter the room code.');
-    if (!videoRaw) return showError('Please enter the YouTube video URL.');
 
-    const videoId = extractVideoId(videoRaw);
-    if (!videoId) return showError('Could not extract video ID from that URL. Make sure it\'s a valid YouTube link.');
+    // Optional now: if the host is already in the room we are told what it is
+    // playing on join and load that. Typing it was the manual step this removes.
+    let videoId = null;
+    if (videoRaw) {
+      videoId = extractVideoId(videoRaw);
+      if (!videoId) return showError('Could not read a video id from that link.');
+    }
 
     try {
       localStorage.setItem('sp_server', server);
@@ -610,8 +615,8 @@
     roomCode  = room;
 
     // Load the YouTube embed
-    loadedVideoId = videoId;
-    ytPlayer.src = `https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=0&controls=1&rel=0&modestbranding=1`;
+    if (videoId) loadVideo(videoId);
+    else updateOverlay();
 
     showScreen('player');
     setStatus('connecting', 'Connecting…');
@@ -631,7 +636,8 @@
     abortStart();
     showScreen('join');
     setStatus('', 'Offline');
-    ytPlayer.src = '';
+    ytPlayer.removeAttribute('src');
+    playerDocLoaded = false;
     playerReady  = false;
     tapUnlocked  = false;
     corrections  = 0;
@@ -646,6 +652,7 @@
     loadedVideoId = null;
     roomVideoId   = null;
     playerOverlay.classList.remove('hidden');
+    updateOverlay();
   }
 
   // ── Tap overlay — unlocks autoplay on mobile ──
@@ -665,12 +672,55 @@
 
   // ── YouTube IFrame postMessage API ──
   // We use postMessage to control the iframe since we can't access its DOM
-  function ytCommand(func, args = []) {
-    if (!tapUnlocked) return; // don't play until user taps
+  // Raw channel to the player. Loading and cueing are not playing, so they must not
+  // be behind the tap gate — the whole point of cueing is to be ready before it.
+  function ytPost(func, args = []) {
     ytPlayer.contentWindow?.postMessage(
       JSON.stringify({ event: 'command', func, args }),
       '*'
     );
+  }
+
+  function ytCommand(func, args = []) {
+    if (!tapUnlocked) return; // don't play until user taps
+    ytPost(func, args);
+  }
+
+  // Switching video must NOT go through iframe.src after the first load. A src
+  // change builds a new document, and the autoplay unlock is a property of the
+  // document the user gestured at — so every video change would silently send every
+  // listener back to tapping the overlay again. cueVideoById keeps the document,
+  // keeps the unlock, and loads without playing, which is exactly what a room
+  // waiting on the host wants.
+  function loadVideo(videoId) {
+    if (!videoId || videoId === loadedVideoId) return;
+    loadedVideoId  = videoId;
+    // Deliberately NOT clearing playerReady: it comes from onReady, which fires once
+    // per document. Cueing keeps the document, so it never fires again — clearing it
+    // would strand this listener at "loading" for the rest of the session. Per-video
+    // readiness is currentYTState instead, reset below and re-reported on cue.
+    currentYTTime  = 0;
+    ytTimeStamp    = 0;
+    currentYTState = -1;
+    lastState      = null;
+    lastBeat       = null;
+    abortStart();
+    endNudge();
+
+    if (!playerDocLoaded) {
+      // First load needs a real document. Tracked with a flag rather than by reading
+      // back iframe.src, which does not reliably read as empty after being cleared.
+      playerDocLoaded = true;
+      ytPlayer.src = `https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=0&controls=1&rel=0&modestbranding=1`;
+    } else {
+      ytPost('cueVideoById', [videoId]);
+    }
+    updateOverlay();
+  }
+
+  function updateOverlay() {
+    const hint = document.getElementById('overlayHint');
+    if (hint) hint.textContent = loadedVideoId ? 'Tap to start audio' : 'Waiting for the host’s video…';
   }
 
   function getIframePlayer() { return ytPlayer; }
@@ -786,6 +836,9 @@
     if (roomVideoId && loadedVideoId && roomVideoId !== loadedVideoId) return false;
     if (!loadedVideoId || !playerReady) return false;
     if (!tapUnlocked) return false;
+    // -1 is "unstarted": set on every cue and cleared only when the NEW video
+    // reports a state. Without this a cue would look instantly ready.
+    if (currentYTState === -1) return false;
     return clockCommits >= 2;
   }
 
@@ -810,7 +863,7 @@
     if (Date.now() - lastHeartbeatAt < 1000) return;
     let state;
     if (roomVideoId && loadedVideoId && roomVideoId !== loadedVideoId) state = 'wrong-video';
-    else if (!loadedVideoId || !playerReady) state = 'loading';
+    else if (!loadedVideoId || !playerReady || currentYTState === -1) state = 'loading';
     else if (!tapUnlocked)                   state = 'needs-tap';
     else if (clockCommits < 2)               state = 'syncing';
     else                                     state = 'ready';
@@ -994,15 +1047,13 @@
       // What the room is playing, according to the host.
       case 'room_video': {
         roomVideoId = msg.videoId || null;
-        const ok = !loadedVideoId || !roomVideoId || roomVideoId === loadedVideoId;
-        console.log('[Syncphony] Room video:', roomVideoId, ok ? '(match)' : '(MISMATCH)');
-        reportStatus();   // the answer just changed — say so now, not in a second
-        if (!ok) {
+        if (roomVideoId && roomVideoId !== loadedVideoId) {
+          console.log('[Syncphony] Following host to', roomVideoId);
           ytCommand('pauseVideo');
-          showSyncBar('paused', 'Different video to the host', msg.title || roomVideoId);
-          showError('The host is playing a different video. Leave and rejoin with: ' +
-                    `https://www.youtube.com/watch?v=${roomVideoId}`);
+          loadVideo(roomVideoId);
+          showSyncBar('waiting', 'Loading the host’s video…', msg.title || '');
         }
+        reportStatus();   // the answer just changed — say so now, not in a second
         break;
       }
 

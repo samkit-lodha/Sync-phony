@@ -5,6 +5,20 @@
 (function () {
   'use strict';
 
+  // Refuse to run twice in one page.
+  //
+  // The manifest injects this script, and the worker ALSO injects it as a fallback
+  // whenever a message to the tab fails. During a page load those two race, and
+  // because the worker broadcasts ten times a second, a single load could leave
+  // several copies running side by side — each with its own timers, its own
+  // countdown, and its own pull-back request. Content scripts from one extension
+  // share an isolated world per frame, so a flag on window is enough to see it.
+  if (window.__syncphonyContentLoaded) {
+    console.warn('[Syncphony] content script already running in this page — second copy stopping');
+    return;
+  }
+  window.__syncphonyContentLoaded = true;
+
   let role          = null;
   let watchdogTimer = null;
   let statePoller   = null;
@@ -25,12 +39,23 @@
   let reportedVideoId = null;   // last id this tab told the worker about (host)
   let roomVideoId     = null;   // what the host says the room is playing (listener)
   let lastHref        = '';
+  let lastKnownVideoId = null;   // last id we could positively identify
+  let lastVideoEl      = null;   // and the element it belonged to
+  let autoFollow       = true;   // mirrored from the worker; session state
+  let lastHostState    = null;
+  let countdownTimer   = null;
+  let countdownEndsAt  = 0;
+  let suppressUntil    = 0;      // while the worker is already moving us
+  let forceStatusReport = false;
+
+  const PULLBACK_DELAY = 5000;
   let lastReportedState = null;
   let lastReportedReady = null;
   let lastClockConfident = true;   // updated from each heartbeat
   let lastHeartbeatAt = 0;
   let statusPoller    = null;
   let wasMismatched   = false;
+  let livenessTimer   = null;
   let seekSettleUntil = 0;
   let startSettleUntil = 0;
 
@@ -91,6 +116,48 @@
     if (typeof d.playLatency === 'number') playLatency = d.playLatency;
   });
 
+  // Every call to the worker goes through here.
+  //
+  // Reloading an extension does not re-inject content scripts into open tabs: the
+  // old script keeps running against a chrome.runtime that no longer exists, and
+  // every call throws "Extension context invalidated". This is not only a
+  // development annoyance — Chrome updates extensions in the background, so it
+  // happens to real users mid-session. Unhandled, the script went on throwing on a
+  // timer forever while its badge still claimed to be hosting a room.
+  let orphaned = false;
+
+  function sendToWorker(msg, cb) {
+    if (orphaned) return;
+    try {
+      if (cb) chrome.runtime.sendMessage(msg, (res) => {
+        if (chrome.runtime.lastError) return;   // reading it suppresses the console noise
+        cb(res);
+      });
+      else chrome.runtime.sendMessage(msg, () => void chrome.runtime.lastError);
+    } catch (e) {
+      if (/context invalidated|Extension context/i.test(e && e.message || '')) becomeOrphan();
+      else console.warn('[Syncphony] worker call failed:', e && e.message);
+    }
+  }
+
+  // Stop cleanly rather than throwing on a timer for the rest of the page's life,
+  // and say what happened — the fix is a page reload, which nobody guesses.
+  function becomeOrphan() {
+    if (orphaned) return;
+    orphaned = true;
+    console.warn('[Syncphony] Extension was reloaded or updated — this page needs refreshing');
+    role = null;
+    clearInterval(statePoller);
+    clearInterval(statusPoller);
+    clearInterval(livenessTimer);
+    clearTimeout(watchdogTimer);
+    abortStart();
+    releaseTrim();
+    pause();
+    showStatusBadge(null, false);
+    showOrphanNotice();
+  }
+
   function getVideo() {
     return document.querySelector('video.html5-main-video') ||
            document.querySelector('video');
@@ -145,10 +212,20 @@
     // than up to two seconds later.
     const changed = state !== lastReportedState || ready !== lastReportedReady;
     if (!changed && now - lastDriftReport < DRIFT_REPORT_MS) return;
+    if (state !== lastReportedState) {
+      console.log('[Syncphony] state →', state, ready ? '(ready)' : '(not ready)');
+    }
     lastDriftReport   = now;
     lastReportedState = state;
     lastReportedReady = ready;
-    try { chrome.runtime.sendMessage({ type: 'drift_report', ms, state, ready }); } catch {}
+    try {
+      sendToWorker({ type: 'drift_report', ms, state, ready });
+    } catch (e) {
+      // Most often "Extension context invalidated": this script was left behind by
+      // an extension reload and the tab has not been reloaded since. Nothing it can
+      // do, but silence here looks exactly like a listener that stopped caring.
+      console.warn('[Syncphony] could not report:', e && e.message);
+    }
   }
 
   // Before the host starts anything there are no heartbeats to hang a report on, and
@@ -157,15 +234,23 @@
   // aside as soon as heartbeats are driving us.
   function reportStatus() {
     if (role !== 'peer') return;
-    if (Date.now() - lastHeartbeatAt < 1000) return;   // heartbeats have it covered
+    const forced = forceStatusReport;
+    forceStatusReport = false;
+    if (!forced && Date.now() - lastHeartbeatAt < 1000) return;   // heartbeats have it covered
     const v = getVideo();
     let state;
-    if (!videoMatches())        state = 'wrong-video';
+    // On YouTube but not on a video at all — home, search, a channel page. That is
+    // not the same as being on the WRONG video, and the host needs to tell them
+    // apart: one is a listener who wandered off, the other is one who is genuinely
+    // out of sync with the room.
+    if (!currentVideoId())      state = autoFollow ? 'off-video' : 'left-deliberately';
+    else if (!videoMatches())   state = autoFollow ? 'wrong-video' : 'left-deliberately';
     else if (!v)                state = 'loading';
     else if (!lastClockConfident) state = 'syncing';
     else if (v.readyState >= 3) state = 'ready';
     else                        state = 'loading';
     reportDrift(null, state);
+    evaluateFollow();
   }
 
   // A seek is only cheap when the target is already buffered. Outside the buffered
@@ -192,8 +277,74 @@
   // The protocol used to say where in a video everyone was, but never WHICH video.
   // A listener sitting on a different one therefore synced perfectly happily to the
   // host's position — right timeline, wrong piece, and nothing anywhere said so.
+  // The URL is the obvious source and the wrong one on its own. Navigating away from
+  // a watch page can leave YouTube playing the same video in its MINIPLAYER: the
+  // address bar no longer names a video, but the player element is still there and
+  // still producing sound. Trusting the URL alone made a host in the miniplayer
+  // report "off-video" and stall the whole room while its own audio played on.
+  function idFromUrl(href) {
+    try {
+      const u = new URL(href, location.origin);
+      const v = u.searchParams.get('v');
+      if (v) return v;
+      // youtu.be/<id> and /embed/<id>
+      if (/^(youtu\.be)$/.test(u.hostname)) return u.pathname.slice(1) || null;
+      const m = u.pathname.match(/^\/embed\/([A-Za-z0-9_-]{11})/);
+      return m ? m[1] : null;
+    } catch { return null; }
+  }
+
+  // Closing the miniplayer does not remove the video element: YouTube leaves it in
+  // the DOM, paused and hidden. So the existence of an element says nothing about
+  // whether the host is still watching anything, and only whether it is actually on
+  // screen tells the two apart.
+  function playerShowing() {
+    const v = getVideo();
+    if (!v) return false;
+    const st = getComputedStyle(v);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    const r = v.getBoundingClientRect();
+    return r.width > 1 && r.height > 1;
+  }
+
   function currentVideoId() {
-    try { return new URL(location.href).searchParams.get('v'); } catch { return null; }
+    const v = getVideo();
+
+    const fromUrl = idFromUrl(location.href);
+    if (fromUrl) { lastKnownVideoId = fromUrl; lastVideoEl = v; return fromUrl; }
+
+    // No id in the URL. If this is the SAME element we last identified, playback has
+    // simply carried on: YouTube moves the existing player into the miniplayer rather
+    // than building a new one, which is exactly why the sound never breaks. Element
+    // identity says "this is the same playback" far more reliably than any markup.
+    if (v && v === lastVideoEl && lastKnownVideoId) {
+      // Still making sound — unambiguous, and not dependent on layout, which a
+      // background tab reports unreliably.
+      if (!v.paused) return lastKnownVideoId;
+      // Paused: on screen means the miniplayer is open and merely paused; hidden
+      // means it was closed and the element is just left over.
+      if (playerShowing()) return lastKnownVideoId;
+      return null;
+    }
+
+    // Otherwise ask the player that owns THIS video element — never the document at
+    // large. A YouTube home page is full of preview players and recommendation
+    // links, so taking the first title link on the page reported a recommended video
+    // as the room's, and auto-follow sent every listener to it.
+    const player = v && v.closest
+      ? v.closest('#movie_player, .html5-video-player, ytd-miniplayer')
+      : null;
+    const link = player && player.querySelector('.ytp-title-link[href]');
+    const scraped = link ? idFromUrl(link.href) : null;
+    if (scraped) { lastKnownVideoId = scraped; lastVideoEl = v; return scraped; }
+
+    // A video is playing but nothing will say which. Worth knowing about rather than
+    // guessing: guessing wrong either stalls the room or sends it to the wrong video.
+    if (v && !v.paused && v.duration > 0) {
+      console.warn('[Syncphony] A video is playing but its id could not be read — ' +
+                   'YouTube markup may have changed');
+    }
+    return null;
   }
 
   function currentVideoTitle() {
@@ -209,7 +360,7 @@
     if (!id || (!force && id === reportedVideoId)) return;
     reportedVideoId = id;
     console.log('[Syncphony] Host video:', id, currentVideoTitle());
-    chrome.runtime.sendMessage({ type: 'video_changed', videoId: id, title: currentVideoTitle() });
+    sendToWorker({ type: 'video_changed', videoId: id, title: currentVideoTitle() });
   }
 
   // YouTube is a single-page app — navigating to another video never reloads the
@@ -217,6 +368,9 @@
   // the fast path; the href check in the state poller is the backstop for when
   // YouTube renames it or stops firing it.
   document.addEventListener('yt-navigate-finish', () => {
+    // Coming back to a watch page inside the SPA never reloads the document, so
+    // nothing re-runs the init. Pick the session back up by hand.
+    if (!role && currentVideoId()) { setTimeout(restoreSession, 300); return; }
     if (role === 'admin') { setTimeout(() => reportVideo(), 300); return; }
     if (role !== 'peer') return;
     // A listener navigating — Back, or opening something else — has just changed
@@ -225,11 +379,75 @@
     // reliably survive YouTube swapping the page around it.
     setTimeout(() => {
       showStatusBadge(role, true);
-      if (!videoMatches()) { pause(); updateBadgeDrift(null, 'wrong video'); }
-      lastHeartbeatAt = 0;   // let the status timer speak even mid-playback
+      if (autoFollow && !wasMismatched) {
+        if (!currentVideoId() || !videoMatches()) pause();
+      }
+      if (!currentVideoId())    updateBadgeDrift(null, 'not on a video');
+      else if (!videoMatches()) updateBadgeDrift(null, 'wrong video');
+      // Report now rather than on the next tick. This used to be done by zeroing
+      // lastHeartbeatAt, which reportStatus reads as "no heartbeats recently" — but
+      // so does evaluateFollow, to decide whether the host is still there. Faking a
+      // dead host to force a status report cancelled the countdown it was about to
+      // start, so the two are no longer sharing one lie.
+      forceStatusReport = true;
       reportStatus();
     }, 300);
   });
+
+  // Whether to start pulling this listener back to the room's video.
+  //
+  // Only ever a countdown, never an immediate yank: the listener may have navigated
+  // on purpose and is about to say so. Joining and host-driven switches are handled
+  // elsewhere and ARE immediate, because neither interrupts a decision in progress.
+  function evaluateFollow() {
+    const why =
+      (role !== 'peer')              ? 'not a listener' :
+      (!autoFollow)                  ? 'following is off' :
+      (videoMatches())               ? 'already on the room video' :
+      (lastHostState !== 'playing')  ? `host is ${lastHostState || 'silent'}` :
+      (Date.now() - lastHeartbeatAt > 3000) ? 'no recent heartbeat' :
+      (Date.now() < suppressUntil)   ? 'a move is already under way' : null;
+
+    if (why) {
+      if (why !== 'already on the room video' && !countdownTimer) {
+        console.log('[Syncphony] no pull-back countdown —', why);
+      }
+      if (why !== 'a move is already under way') cancelCountdown();
+      return;
+    }
+    startCountdown();
+  }
+
+  function startCountdown() {
+    if (countdownTimer) return;                       // already running
+    countdownEndsAt = Date.now() + PULLBACK_DELAY;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((countdownEndsAt - Date.now()) / 1000));
+      showFollowToast(left);
+      if (Date.now() >= countdownEndsAt) {
+        cancelCountdown();
+        sendToWorker({ type: 'pullback_due' });
+      }
+    };
+    tick();
+    countdownTimer = setInterval(tick, 250);
+  }
+
+  function cancelCountdown() {
+    if (countdownTimer) clearInterval(countdownTimer);
+    countdownTimer = null;
+    hideFollowToast();
+  }
+
+  // "Stay here" — the consent we could not ask for in advance, captured at the only
+  // moment the listener actually knows the answer.
+  function stayHere() {
+    cancelCountdown();
+    autoFollow = false;
+    sendToWorker({ type: 'set_auto_follow', value: false, reason: 'stay-here' });
+    renderBadgeToggle();
+    reportStatus();
+  }
 
   // A listener has no business syncing to a position in something it is not playing.
   function videoMatches() {
@@ -238,14 +456,24 @@
   }
 
   function reportPlayerState() {
-    const state = getState();
-    const pos   = getPos();
-    if (state === null) return;
     if (location.href !== lastHref) { lastHref = location.href; reportVideo(); }
+
+    // No video here — the host navigated to YouTube's home page, a channel, search.
+    // Report that rather than falling silent. Silence is indistinguishable from a
+    // crash, a dead network or a killed server, so every listener is left guessing
+    // while their video quietly stops for no stated reason.
+    const state = getState();
+    if (state === null || !currentVideoId()) {
+      sendToWorker({ type: 'player_state', pos: 0, state: 'off-video', localT: Date.now() });
+      updateBadgeDrift(null, 'not on a video — room paused');
+      return;
+    }
+
+    const pos = getPos();
     // Stamp the clock at the same instant we read the position. The hop to the
     // background worker is async, so timestamping there would attribute the
     // messaging delay to playback and report a position slightly in the past.
-    chrome.runtime.sendMessage({ type: 'player_state', pos, state, localT: Date.now() });
+    sendToWorker({ type: 'player_state', pos, state, localT: Date.now() });
   }
 
   function attachAdminListeners() {
@@ -260,6 +488,11 @@
   }
 
   function applyHeartbeat(msg) {
+    // Recorded before any early return: a heartbeat arrived, and whether we act on
+    // it is a separate question from whether the host is alive and what it is doing.
+    lastHeartbeatAt = Date.now();
+    lastHostState   = msg.state || null;
+
     const v = getVideo();
     if (!v) return;
 
@@ -269,6 +502,10 @@
       abortStart();
       releaseTrim();
       pause();
+      // Say why. Without this the video simply stops while the badge goes on
+      // reporting a drift figure from before the host went away.
+      updateBadgeDrift(null, 'host stopped');
+      reportDrift(null, 'host-quiet');
     }, WATCHDOG_TIMEOUT);
 
     // Right timeline, wrong piece. Seeking this video to the host's position would
@@ -277,10 +514,15 @@
       abortStart();
       releaseTrim();
       breachSince = 0;
+      // Once, on arriving — never on every heartbeat. Pausing ten times a second
+      // held the listener's play button down so no other video could be played at
+      // all, which is not "showing them they are out of sync", it is breaking their
+      // browser. And if they have opted out, their player is not ours to touch.
+      if (autoFollow && !wasMismatched) pause();
       wasMismatched = true;
-      pause();
-      updateBadgeDrift(null, 'wrong video');
-      reportDrift(null, 'wrong-video');
+      updateBadgeDrift(null, autoFollow ? 'wrong video' : 'browsing');
+      reportDrift(null, autoFollow ? 'wrong-video' : 'left-deliberately');
+      evaluateFollow();
       return;
     }
 
@@ -298,7 +540,6 @@
     // `t` is server time; `clockOffset` (serverTime - ourLocalTime) comes from the
     // background worker's NTP handshake. Subtracting it puts `t` on our own clock,
     // so `hostT0` is the local-clock instant that `pos` describes.
-    lastHeartbeatAt = Date.now();
     const { pos, state, t, clockOffset = 0, clockConfident = true } = msg;
     lastClockConfident = clockConfident;
     const hostT0      = t - clockOffset;
@@ -323,6 +564,18 @@
 
     const transitioned = state !== lastState;
     lastState = state;
+
+    // The host is on YouTube but not on a video. Distinct from the host pausing,
+    // and distinct again from the host going silent.
+    if (state === 'off-video') {
+      abortStart();
+      releaseTrim();
+      breachSince = 0;
+      pause();
+      updateBadgeDrift(null, 'host left the video');
+      reportDrift(null, 'host-off-video');
+      return;
+    }
 
     if (state === 'paused' || state === 'buffering') {
       abortStart();
@@ -542,6 +795,7 @@
         role = msg.role;
         console.log('[Syncphony] Room joined as', role);
         showStatusBadge(role, true);
+        startLivenessWatch();
         if (role === 'admin') {
           waitForVideo(attachAdminListeners);
           reportVideo(true);   // tell the room what we are on, before any heartbeat
@@ -550,6 +804,24 @@
           statusPoller = setInterval(reportStatus, 1000);
           reportStatus();
         }
+        break;
+
+      // The worker is about to move this tab. It is briefly still on the wrong
+      // video, and without this it would flash a countdown for a move already
+      // under way.
+      case 'follow_starting':
+        suppressUntil = Date.now() + 8000;
+        cancelCountdown();
+        break;
+
+      case 'follow_mode':
+        autoFollow = msg.autoFollow !== false;
+        renderBadgeToggle();
+        if (!autoFollow) cancelCountdown();
+        if (msg.reason === 'gave-up') {
+          showOrphanStyleNotice('You keep leaving — follow is off. Re-check to rejoin.');
+        }
+        reportStatus();
         break;
 
       // What the room is playing, according to the host.
@@ -615,6 +887,98 @@
     }
   });
 
+  // Whether our own session is still alive is a question with an authoritative
+  // answer, so ASK, rather than inferring it from silence.
+  //
+  // Inferring was wrong in a way that took a while to see: the worker only speaks to
+  // this tab when it has something to relay, so it goes quiet whenever the HOST goes
+  // quiet — navigating away, pausing at a red light, anything. A listener would then
+  // decide its own extension had died and tear itself down, while sitting on a
+  // perfectly healthy connection. Nothing revived it either, since the listener had
+  // not navigated and no page load was coming.
+  const LIVENESS_CHECK_MS = 3000;
+
+  function startLivenessWatch() {
+    clearInterval(livenessTimer);
+    livenessTimer = setInterval(() => {
+      if (orphaned) return;
+      try {
+        chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
+          // An unreachable worker (terminated, or this script orphaned by an
+          // extension reload) surfaces here as lastError.
+          if (chrome.runtime.lastError) return dropSession('extension unreachable');
+          if (!status || !status.connected) return dropSession('worker reports disconnected');
+          // Connected but we lost our role — revive rather than sit there inert.
+          if (!role && status.role) restoreSession();
+        });
+      } catch { becomeOrphan(); }
+    }, LIVENESS_CHECK_MS);
+  }
+
+  function dropSession(why) {
+    if (!role) return;
+    console.warn('[Syncphony] Dropping session —', why);
+    role = null;
+    clearInterval(statusPoller);
+    clearTimeout(watchdogTimer);
+    abortStart();
+    releaseTrim();
+    pause();
+    showStatusBadge(null, false);
+  }
+
+  function showFollowToast(seconds) {
+    let el = document.getElementById('syncphony-follow-toast');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'syncphony-follow-toast';
+      Object.assign(el.style, {
+        position: 'fixed', bottom: '74px', right: '24px', zIndex: '99999',
+        background: 'rgba(15,15,20,0.96)', color: '#fff',
+        fontFamily: 'system-ui, sans-serif', fontSize: '13px',
+        padding: '10px 14px', borderRadius: '10px', display: 'flex',
+        alignItems: 'center', gap: '10px', pointerEvents: 'auto',
+        boxShadow: '0 2px 12px rgba(0,0,0,0.45)',
+        border: '1px solid rgba(249,115,22,0.5)',
+      });
+      const text = document.createElement('span');
+      text.id = 'syncphony-follow-text';
+      const btn = document.createElement('button');
+      btn.textContent = 'Stay here';
+      Object.assign(btn.style, {
+        background: 'transparent', border: '1px solid #f97316', color: '#f97316',
+        borderRadius: '6px', padding: '4px 10px', fontSize: '12px',
+        cursor: 'pointer', fontFamily: 'inherit',
+      });
+      btn.addEventListener('click', stayHere);
+      el.append(text, btn);
+      document.body.appendChild(el);
+    }
+    const t = document.getElementById('syncphony-follow-text');
+    if (t) t.textContent = `Returning to the room's video in ${seconds}…`;
+  }
+
+  function hideFollowToast() {
+    const el = document.getElementById('syncphony-follow-toast');
+    if (el) el.remove();
+  }
+
+  function showOrphanNotice() {
+    let el = document.getElementById('syncphony-orphan');
+    if (el) return;
+    el = document.createElement('div');
+    el.id = 'syncphony-orphan';
+    Object.assign(el.style, {
+      position: 'fixed', bottom: '24px', right: '24px', zIndex: '99999',
+      background: 'rgba(120,20,20,0.95)', color: '#fff',
+      fontFamily: 'system-ui, sans-serif', fontSize: '13px',
+      padding: '10px 14px', borderRadius: '10px', maxWidth: '260px',
+      boxShadow: '0 2px 12px rgba(0,0,0,0.4)', lineHeight: '1.45',
+    });
+    el.textContent = 'Syncphony was updated — reload this page to rejoin.';
+    document.body.appendChild(el);
+  }
+
   // ─── Status badge ─────────────────────────────────────────────────────────
   function showStatusBadge(r, connected) {
     let badge = document.getElementById('syncphony-badge');
@@ -635,8 +999,9 @@
     if (!connected) { badge.style.opacity = '0'; return; }
     const color = r === 'admin' ? '#f97316' : '#22c55e';
     const label = r === 'admin' ? 'Syncphony — Admin' : 'Syncphony — Listening';
-    badge.innerHTML = `<span style="width:8px;height:8px;border-radius:50%;background:${color};display:inline-block;flex-shrink:0"></span> ${label} <span id="syncphony-peer-count" style="opacity:0.5;margin-left:4px"></span><span id="syncphony-drift" style="margin-left:6px;font-variant-numeric:tabular-nums;font-weight:600"></span>`;
+    badge.innerHTML = `<span style="width:8px;height:8px;border-radius:50%;background:${color};display:inline-block;flex-shrink:0"></span> ${label} <span id="syncphony-peer-count" style="opacity:0.5;margin-left:4px"></span><span id="syncphony-drift" style="margin-left:6px;font-variant-numeric:tabular-nums;font-weight:600"></span><span id="syncphony-follow-toggle"></span>`;
     badge.style.opacity = '1';
+    renderBadgeToggle();
   }
 
   // Live drift readout. Costs nothing meaningful: `delta` is already computed on
@@ -654,13 +1019,66 @@
     el.style.color  = a <= 30 ? '#22c55e' : a <= 80 ? '#f59e0b' : '#ef4444';
   }
 
+  // The toggle lives on the badge as well as in the popup: it is the control a
+  // listener reaches for most, and making them open the popup every time they want
+  // to look something up is the friction this whole feature exists to remove.
+  //
+  // Only this element takes pointer events. The badge itself stays click-through so
+  // it can never swallow a click meant for the player behind it.
+  function renderBadgeToggle() {
+    const host = document.getElementById('syncphony-follow-toggle');
+    if (!host) return;
+    if (role !== 'peer') { host.textContent = ''; return; }
+
+    host.textContent = '';
+    const btn = document.createElement('span');
+    btn.textContent = autoFollow ? '🔒 following' : '🔓 browsing';
+    btn.title = autoFollow
+      ? "You will be returned to the room's video. Click to browse freely."
+      : "Click to rejoin the room's video.";
+    Object.assign(btn.style, {
+      marginLeft: '8px', paddingLeft: '8px', cursor: 'pointer',
+      pointerEvents: 'auto', opacity: '0.85', fontSize: '12px',
+      borderLeft: '1px solid rgba(255,255,255,0.18)',
+    });
+    btn.addEventListener('click', () => {
+      const next = !autoFollow;
+      autoFollow = next;
+      sendToWorker({ type: 'set_auto_follow', value: next, reason: 'badge' });
+      renderBadgeToggle();
+      if (!next) cancelCountdown();
+      reportStatus();
+    });
+    host.appendChild(btn);
+  }
+
+  function showOrphanStyleNotice(text) {
+    let el = document.getElementById('syncphony-notice');
+    if (el) el.remove();
+    el = document.createElement('div');
+    el.id = 'syncphony-notice';
+    Object.assign(el.style, {
+      position: 'fixed', bottom: '74px', right: '24px', zIndex: '99999',
+      background: 'rgba(15,15,20,0.96)', color: '#fff',
+      fontFamily: 'system-ui, sans-serif', fontSize: '13px',
+      padding: '10px 14px', borderRadius: '10px', maxWidth: '280px',
+      boxShadow: '0 2px 12px rgba(0,0,0,0.45)', lineHeight: '1.45',
+    });
+    el.textContent = text;
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 8000);
+  }
+
   function updateBadgePeerCount(count) {
     const el = document.getElementById('syncphony-peer-count');
     if (el) el.textContent = count > 0 ? `· ${count} listener${count !== 1 ? 's' : ''}` : '';
   }
 
   // ─── Restore on tab reload ─────────────────────────────────────────────────
-  chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
+  function restoreSession() {
+    if (orphaned) return;
+    try {
+    chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
     if (chrome.runtime.lastError) return;
     if (!status || !status.connected) return;
 
@@ -675,7 +1093,9 @@
     if (status.roomVideo && status.roomVideo.videoId) {
       roomVideoId = status.roomVideo.videoId;
     }
+    if (typeof status.autoFollow === 'boolean') autoFollow = status.autoFollow;
 
+    startLivenessWatch();
     if (role === 'admin') {
       waitForVideo(attachAdminListeners);
     } else if (role === 'peer') {
@@ -686,6 +1106,10 @@
     }
     console.log('[Syncphony] Restored session as', role,
                 roomVideoId ? `(room video ${roomVideoId}, ${videoMatches() ? 'match' : 'MISMATCH'})` : '');
-  });
+    });
+    } catch { becomeOrphan(); }
+  }
+
+  restoreSession();
 
 })();
