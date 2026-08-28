@@ -142,6 +142,28 @@ Video ids are validated against `^[A-Za-z0-9_-]{11}$` server-side rather than
 trusted — the value is echoed to every listener and used to build a URL — and only
 the host can set one.
 
+## Starting together
+
+YouTube autoplays on navigation, so switching to the next piece would otherwise
+start the host playing while listeners are still being told what the video even is.
+The extension cancels that first automatic play and leaves the video paused.
+
+Exactly one play is cancelled — the automatic one — and nothing after it. Holding the
+video paused until the room was ready would mean holding the host's own play button
+down, which is the trap the listener side had to be dug out of. The host's press is
+theirs, ready or not.
+
+What replaces the gate is information. The host's badge shows where the room stands:
+
+```
+waiting 2/4 · 1 loading, 1 needs-tap        →   room ready — press play
+```
+
+So starting early is a legitimate choice made with the facts, rather than something
+the software has to prevent. A listener still loading, on the wrong video, or waiting
+for a tap holds the room back; one who has deliberately opted out of following does
+not, since they have said they are not part of this piece.
+
 ## Staying on the room's video
 
 A listener's badge carries a **🔒 following / 🔓 browsing** toggle, mirrored by a

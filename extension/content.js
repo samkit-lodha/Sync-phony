@@ -37,6 +37,9 @@
   let lastSeekAt      = 0;
   let lastDriftReport = 0;
   let reportedVideoId = null;   // last id this tab told the worker about (host)
+  let reportedTitle   = null;   // ...and the title that went with it
+  let roomSync        = null;   // the room's readiness, as the host sees it
+  let cancelAutoplayUntil = 0;  // window in which the next play is YouTube's, not ours
   let roomVideoId     = null;   // what the host says the room is playing (listener)
   let lastHref        = '';
   let lastKnownVideoId = null;   // last id we could positively identify
@@ -355,12 +358,37 @@
     return document.title.replace(/\s*-\s*YouTube$/, '').trim() || null;
   }
 
+  // The id and the title do not arrive together. YouTube updates the URL first and
+  // the page title a few hundred ms later, so reporting both at the moment the URL
+  // changes pairs the new id with the PREVIOUS video's title — and then, having
+  // recorded the id as sent, never corrects it.
+  //
+  // The id is what sync depends on, so it still goes out immediately. The title is
+  // cosmetic and allowed to catch up: a change in EITHER is worth re-reporting, and
+  // a short burst of re-checks after a navigation gives the title time to settle.
   function reportVideo(force) {
     const id = currentVideoId();
-    if (!id || (!force && id === reportedVideoId)) return;
+    if (!id) return;
+    const title = currentVideoTitle();
+    if (!force && id === reportedVideoId && title === reportedTitle) return;
+
+    // A new video, and YouTube is about to start playing it. Listeners have not
+    // even been told what it is yet, let alone loaded it, so starting now
+    // guarantees the room begins out of sync. Hold, and let the host start when
+    // the roster says everyone is with them.
+    if (role === 'admin' && id !== reportedVideoId) {
+      cancelAutoplayUntil = Date.now() + 4000;
+      pause();
+    }
+
     reportedVideoId = id;
-    console.log('[Syncphony] Host video:', id, currentVideoTitle());
-    sendToWorker({ type: 'video_changed', videoId: id, title: currentVideoTitle() });
+    reportedTitle   = title;
+    console.log('[Syncphony] Host video:', id, title);
+    sendToWorker({ type: 'video_changed', videoId: id, title });
+  }
+
+  function scheduleVideoRecheck() {
+    [300, 900, 2000].forEach(d => setTimeout(() => { if (role === 'admin') reportVideo(); }, d));
   }
 
   // YouTube is a single-page app — navigating to another video never reloads the
@@ -371,7 +399,7 @@
     // Coming back to a watch page inside the SPA never reloads the document, so
     // nothing re-runs the init. Pick the session back up by hand.
     if (!role && currentVideoId()) { setTimeout(restoreSession, 300); return; }
-    if (role === 'admin') { setTimeout(() => reportVideo(), 300); return; }
+    if (role === 'admin') { scheduleVideoRecheck(); return; }
     if (role !== 'peer') return;
     // A listener navigating — Back, or opening something else — has just changed
     // whether it still matches the room. Reflect that immediately rather than
@@ -456,7 +484,11 @@
   }
 
   function reportPlayerState() {
-    if (location.href !== lastHref) { lastHref = location.href; reportVideo(); }
+    if (location.href !== lastHref) {
+      lastHref = location.href;
+      reportVideo();            // the id, at once — sync depends on it
+      scheduleVideoRecheck();   // the title, once YouTube has caught up
+    }
 
     // No video here — the host navigated to YouTube's home page, a channel, search.
     // Report that rather than falling silent. Silence is indistinguishable from a
@@ -474,6 +506,7 @@
     // background worker is async, so timestamping there would attribute the
     // messaging delay to playback and report a position slightly in the past.
     sendToWorker({ type: 'player_state', pos, state, localT: Date.now() });
+    updateAdminBadge();   // "press play" has to appear and clear with the player
   }
 
   function attachAdminListeners() {
@@ -482,6 +515,20 @@
     console.log('[Syncphony] Admin listeners attached to video element');
     ['play', 'pause', 'seeking', 'waiting', 'canplay'].forEach(evt => {
       v.addEventListener(evt, reportPlayerState);
+    });
+
+    // Cancel exactly one play — the automatic one that follows a video change — and
+    // nothing after it. Repeatedly pausing until the room is ready would hold the
+    // host's own play button down, which is the trap the listener side already fell
+    // into. The host's second press is theirs, ready or not; the badge has told them
+    // where the room stands and starting early is a legitimate choice.
+    v.addEventListener('play', () => {
+      if (role !== 'admin' || !cancelAutoplayUntil) return;
+      if (Date.now() > cancelAutoplayUntil) { cancelAutoplayUntil = 0; return; }
+      cancelAutoplayUntil = 0;
+      console.log('[Syncphony] Holding the new video until the room is ready');
+      pause();
+      updateAdminBadge();
     });
     clearInterval(statePoller);
     statePoller = setInterval(reportPlayerState, HEARTBEAT_MS);
@@ -843,6 +890,12 @@
       case 'peer_count':
         updateBadgePeerCount(msg.count);
         break;
+
+      // Only the host is sent this.
+      case 'room_sync':
+        roomSync = msg;
+        updateAdminBadge();
+        break;
       // The room no longer exists. Drop everything and stop presenting as joined.
       case 'room_closed':
         console.log('[Syncphony] Room closed:', msg.reason);
@@ -1067,6 +1120,38 @@
     el.textContent = text;
     document.body.appendChild(el);
     setTimeout(() => el.remove(), 8000);
+  }
+
+  // The host is on the YouTube page, not in the popup, so this is where the answer
+  // to "can I start yet?" has to appear.
+  let adminBadgeText = null;
+
+  function updateAdminBadge() {
+    if (role !== 'admin') return;
+    const el = document.getElementById('syncphony-drift');
+    if (!el) return;
+    if (!roomSync || !roomSync.total) { setAdminBadge(el, '', ''); return; }
+
+    const { ready = 0, present = 0, allReady = false, blocked = {} } = roomSync;
+    const paused = getState() === 'paused';
+
+    if (allReady && paused) return setAdminBadge(el, 'room ready — press play', '#22c55e');
+    if (allReady)            return setAdminBadge(el, '', '');
+
+    const why = Object.entries(blocked)
+      .sort((a, b) => b[1] - a[1])
+      .map(([state, n]) => `${n} ${state}`)
+      .join(', ');
+    setAdminBadge(el, `waiting ${ready}/${present}${why ? ' · ' + why : ''}`, '#f59e0b');
+  }
+
+  // Called ten times a second from the state poller, so only touch the DOM when
+  // the words actually change.
+  function setAdminBadge(el, text, color) {
+    if (text === adminBadgeText) return;
+    adminBadgeText = text;
+    el.textContent = text;
+    el.style.color = color;
   }
 
   function updateBadgePeerCount(count) {

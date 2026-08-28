@@ -429,6 +429,7 @@ function handleMessage(msg) {
     case 'room_sync': {
       lastRoomSync = msg;
       sendToPopup(msg);
+      broadcastToTabs(msg);   // the host's own page shows it too; that is where they are looking
       break;
     }
 
