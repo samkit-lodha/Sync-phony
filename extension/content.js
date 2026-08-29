@@ -123,6 +123,10 @@
   // exists to read, and playLatency converges to less than the truth, start after
   // start — it never learns the latency it is there to cancel.
   const START_MEASURE   = 700;
+  // A start needs no seek if we are already sitting where the host is resuming
+  // from. These bound "already there" and "the moment has not yet passed".
+  const FAST_START_TOL  = 0.25;   // seconds of position error we can simply play into
+  const FAST_START_LATE = 400;    // ms past the ideal instant we will still take
 
   // This machine's play() latency is a hardware/browser property, not a session
   // one — carry it across reloads so the first start of a performance is already
@@ -706,7 +710,9 @@
     if (transitioned) {
       releaseTrim();
       breachSince = 0;
-      armStart(pos, hostT0);
+      // Try to start without moving first. armStart is a resync tool, and pausing
+      // and resuming is not a resync — see the note on fastStart.
+      if (!fastStart(pos, hostT0)) armStart(pos, hostT0);
       updateBadgeDrift(null, 'starting…');
       reportDrift(null, 'starting');
       return;
@@ -797,6 +803,52 @@
   // Pre-buffer at a point in the near future, then release at the moment the host
   // arrives there. Starting from a seeked, ready, paused player is far quicker and
   // far more repeatable than seeking and playing in one go from cold.
+  // The common start costs nothing but waiting for the right instant.
+  //
+  // When the host pauses and plays again, nobody moved: every listener is sitting
+  // on the same frame the host is about to resume from, with that frame buffered.
+  // Nothing needs finding. Running the full scheduled start there — pre-buffer
+  // ahead, seek, wait for the seek to land, release — spends 400-900ms and throws
+  // away the buffer we were already sitting on, to arrive at a position we had not
+  // left. armStart exists for listeners that are genuinely somewhere else: joining,
+  // returning from another video, following a host seek, recovering from real drift.
+  //
+  // So: if we are already within a frame or two of where the host is resuming, just
+  // schedule play() for the instant the host's position reaches ours. The only wait
+  // left is this machine's own play latency, which is measured and compensated.
+  function fastStart(pos, hostT0) {
+    const v = getVideo();
+    if (!v) return false;
+
+    const myPos = getPos();
+    const delta = myPos - pos;                 // seconds we sit ahead of the resume point
+    if (Math.abs(delta) > FAST_START_TOL) return false;   // genuinely elsewhere
+    // HAVE_FUTURE_DATA. Without it, play() stalls and we would have been better off
+    // pre-buffering after all.
+    if (v.readyState < 3) return false;
+
+    // The wall-clock instant the host's position reaches ours, pulled forward by
+    // how long this machine takes to turn play() into sound.
+    const startAt = hostT0 + delta * 1000 - playLatency;
+    const wait    = startAt - Date.now();
+    // Too late to hit it — schedule a proper start rather than begin behind.
+    if (wait < -FAST_START_LATE) return false;
+
+    abortStart();
+    starting    = true;
+    startOnTime = wait > -50;   // near enough for the residual to mean playLatency
+    startTimer  = setTimeout(() => {
+      play();
+      starting = false;
+      startSettleUntil = Date.now() + START_MEASURE;
+      setTimeout(measureStartError, START_MEASURE);
+    }, Math.max(0, wait));
+
+    console.log(`[Syncphony] Fast start in ${Math.max(0, Math.round(wait))}ms ` +
+                `(${Math.round(delta * 1000)}ms from the resume point, no seek)`);
+    return true;
+  }
+
   function armStart(pos, hostT0) {
     const v = getVideo();
     if (!v) return;
@@ -874,7 +926,18 @@
   function measureStartError() {
     const v = getVideo();
     if (!v || v.paused || !lastBeat || lastBeat.state !== 'playing') return;
-    if (!startOnTime) return;        // buffering overran; this says nothing about latency
+
+    // Whatever the start left behind, trim it out rather than banking it.
+    //
+    // SYNC_TARGET is 30ms, so a start that lands at 24ms is inside the deadband and
+    // the loop leaves it alone — for the rest of the piece. Landing badly used to
+    // get you corrected down to SYNC_RELEASE; landing well did not, which made a
+    // better start sound worse. Measure first, since that reading IS this machine's
+    // play latency, then polish: the trim that removes 24ms is inaudible, so there
+    // is no reason to keep it.
+    const polish = () => { trimming = true; breachSince = 0; };
+
+    if (!startOnTime) { polish(); return; }   // says nothing about latency, but still fix it
 
     const expected = lastBeat.pos + (Date.now() - lastBeat.hostT0) / 1000;
     const errMs    = (expected - v.currentTime) * 1000;   // positive = we are behind
@@ -883,6 +946,7 @@
     playLatency = Math.max(0, Math.min(600, playLatency + errMs * 0.6));
     console.log(`[Syncphony] start error ${errMs.toFixed(0)}ms → playLatency now ${playLatency.toFixed(0)}ms`);
     chrome.storage.local.set({ playLatency });
+    polish();
   }
 
   function waitForVideo(cb, retries = 20) {

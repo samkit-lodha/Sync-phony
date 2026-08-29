@@ -513,6 +513,10 @@
   // exists to read, and playLatency converges to less than the truth, start after
   // start — it never learns the latency it is there to cancel.
   const START_MEASURE    = 1200;   // longer than the extension: the iframe hop is slower
+  // A start needs no seek if we already sit where the host is resuming from.
+  const FAST_START_TOL   = 0.30;   // a little looser than the extension: estimatedYTTime
+                                   // is extrapolated between infoDelivery reports
+  const FAST_START_LATE  = 500;
 
   // This device's play latency is a hardware property, not a session one.
   try {
@@ -1164,7 +1168,8 @@
     // while paused, and release at the moment the host arrives.
     if (transitioned) {
       endNudge(); breachSince = seekSettleUntil = 0;
-      armStart(pos, hostT0);
+      // Try to start without moving first — see the note on fastStart.
+      if (!fastStart(pos, hostT0)) armStart(pos, hostT0);
       showSyncBar('synced', 'Starting…', formatTime(expectedPos));
       reportDrift(null, 'starting');
       return;
@@ -1251,6 +1256,37 @@
   // Pre-buffer at a point in the near future, then release at the moment the host
   // arrives there. Starting from a seeked, ready, paused player is far quicker and
   // far more repeatable than seeking and playing in one go from cold.
+  // Kept in step with extension/content.js. When the host pauses and plays again
+  // nobody moved: this phone is sitting on the frame the host is about to resume
+  // from, already loaded. Running the full scheduled start there spends the whole
+  // lead and cues away from a position we had not left. armStart is for a player
+  // that is genuinely somewhere else.
+  function fastStart(pos, hostT0) {
+    if (!tapUnlocked || !loadedVideoId || !playerReady) return false;
+    if (currentYTState === -1) return false;         // nothing loaded to play yet
+
+    const delta = estimatedYTTime() - pos;
+    if (Math.abs(delta) > FAST_START_TOL) return false;
+
+    const startAt = hostT0 + delta * 1000 - playLatency;
+    const wait    = startAt - Date.now();
+    if (wait < -FAST_START_LATE) return false;
+
+    abortStart();
+    starting    = true;
+    startOnTime = wait > -50;
+    startTimer  = setTimeout(() => {
+      ytCommand('playVideo');
+      starting = false;
+      startSettleUntil = Date.now() + START_MEASURE;
+      setTimeout(measureStartError, START_MEASURE);
+    }, Math.max(0, wait));
+
+    console.log(`[Syncphony] Fast start in ${Math.max(0, Math.round(wait))}ms ` +
+                `(${Math.round(delta * 1000)}ms from the resume point, no cue)`);
+    return true;
+  }
+
   function armStart(pos, hostT0) {
     abortStart();
     if (!tapUnlocked) return;      // can't drive the player until the user taps
