@@ -28,7 +28,15 @@
   let startTimer      = null;
   let startReadyTimer = null;
   let startOnTime     = true;
-  let playLatency     = 120;   // ms from play() to actual sound — measured per machine
+  // Two regimes, two estimates. Starting a paused, buffered player takes a few tens
+  // of ms; starting one that has just seeked into a freshly loaded video takes
+  // hundreds, because the decoder is cold. Both are true, and averaging them into
+  // one number is wrong for both: a single cold start would drag a warm estimate of
+  // 15ms up to 150ms, and the next pause-play would then begin that far early, land
+  // ahead, and drag it back. Each path measures and uses its own.
+  let warmLatency     = 40;    // paused and buffered — what fastStart compensates
+  let coldLatency     = 200;   // after a seek into new material — what armStart does
+  let startWasWarm    = false; // which one the pending start belongs to
   let seekObserved    = 200;   // ms from seekTo() to the seek landing — measured too
   let trimming        = false; // currently leaning the rate to close an error
   let appliedRate     = 1;
@@ -84,8 +92,8 @@
   // stream already flowing the other way.
   const DRIFT_REPORT_MS  = 2000;
   // The lead cannot be a constant. A start is released only once the seek has
-  // landed, and sound only arrives playLatency after that — so if the lead is
-  // shorter than seek + playLatency, play() is necessarily called after the instant
+  // landed, and sound only arrives coldLatency after that — so if the lead is
+  // shorter than seek + coldLatency, play() is necessarily called after the instant
   // it was aiming at. The start is then structurally late, startOnTime goes false,
   // and the latency estimator stops learning: it pins at the boundary and stays
   // there however many starts follow. Size the lead from what this device actually
@@ -120,19 +128,29 @@
   const BREACH_MS       = 200;    // sustained this long before acting
   // Correction is held off for this long after a start so measureStartError can read
   // the raw error. Without the hold the trim eats the very quantity the measurement
-  // exists to read, and playLatency converges to less than the truth, start after
+  // exists to read, and the estimate converges to less than the truth, start after
   // start — it never learns the latency it is there to cancel.
   const START_MEASURE   = 700;
   // A start needs no seek if we are already sitting where the host is resuming
   // from. These bound "already there" and "the moment has not yet passed".
   const FAST_START_TOL  = 0.25;   // seconds of position error we can simply play into
-  const FAST_START_LATE = 400;    // ms past the ideal instant we will still take
+  // How late we will still take the fast path. It has to be small enough that the
+  // resulting error can be TRIMMED away, because a trim is inaudible and a seek is
+  // not. At 400ms a listener with a high play latency was accepted at ~300ms behind
+  // — past SEEK_AT — so it started late and then paid for an audible seek to fix it,
+  // when falling back to armStart would have scheduled the start properly.
+  const FAST_START_LATE = 120;
 
   // This machine's play() latency is a hardware/browser property, not a session
   // one — carry it across reloads so the first start of a performance is already
   // calibrated from the last.
-  chrome.storage.local.get(['playLatency'], d => {
-    if (typeof d.playLatency === 'number') playLatency = d.playLatency;
+  chrome.storage.local.get(['warmLatency', 'coldLatency'], d => {
+    if (typeof d.warmLatency === 'number') warmLatency = d.warmLatency;
+    if (typeof d.coldLatency === 'number') coldLatency = d.coldLatency;
+    // The old single estimate is deliberately NOT carried over. It was measured
+    // across both regimes and belongs to neither, so seeding from it means
+    // converging away from a wrong answer rather than towards a right one from a
+    // sensible default. Two or three starts either way, and the default is honest.
   });
 
   // Every call to the worker goes through here.
@@ -829,14 +847,15 @@
 
     // The wall-clock instant the host's position reaches ours, pulled forward by
     // how long this machine takes to turn play() into sound.
-    const startAt = hostT0 + delta * 1000 - playLatency;
+    const startAt = hostT0 + delta * 1000 - warmLatency;
     const wait    = startAt - Date.now();
     // Too late to hit it — schedule a proper start rather than begin behind.
     if (wait < -FAST_START_LATE) return false;
 
     abortStart();
-    starting    = true;
-    startOnTime = wait > -50;   // near enough for the residual to mean playLatency
+    starting     = true;
+    startWasWarm = true;
+    startOnTime  = wait > -50;   // near enough for the residual to mean latency
     startTimer  = setTimeout(() => {
       play();
       starting = false;
@@ -854,7 +873,8 @@
     if (!v) return;
 
     abortStart();
-    starting = true;
+    starting     = true;
+    startWasWarm = false;
     v.pause();
 
     // Bounded, and deliberately NOT fed by seekObserved. The start seeks AHEAD into
@@ -863,13 +883,13 @@
     // start aim further than the last, which makes it slower still. On a player
     // whose seek cost is independent of distance the loop is invisible; on MSE,
     // where cost grows with distance, it runs away and every start rebuffers.
-    // playLatency is bounded and does not depend on how far we seek, so it is safe.
+    // coldLatency is bounded and does not depend on how far we seek, so it is safe.
     const lead      = Math.min(MAX_START_LEAD,
-                               Math.max(MIN_START_LEAD, playLatency + LEAD_MARGIN));
+                               Math.max(MIN_START_LEAD, coldLatency + LEAD_MARGIN));
     const targetPos = pos + (Date.now() - hostT0) / 1000 + lead / 1000;
     // Wall-clock instant the host itself reaches targetPos, pulled forward by how
     // long this machine takes to turn play() into audible sound.
-    const startAt   = hostT0 + (targetPos - pos) * 1000 - playLatency;
+    const startAt   = hostT0 + (targetPos - pos) * 1000 - coldLatency;
 
     const seekIssuedAt = Date.now();
     seekTo(targetPos);
@@ -943,9 +963,17 @@
     const errMs    = (expected - v.currentTime) * 1000;   // positive = we are behind
     if (Math.abs(errMs) > 2000) return;                   // a seek intervened; ignore
 
-    playLatency = Math.max(0, Math.min(600, playLatency + errMs * 0.6));
-    console.log(`[Syncphony] start error ${errMs.toFixed(0)}ms → playLatency now ${playLatency.toFixed(0)}ms`);
-    chrome.storage.local.set({ playLatency });
+    // Credited to the regime it came from, never mixed.
+    if (startWasWarm) {
+      warmLatency = Math.max(0, Math.min(400, warmLatency + errMs * 0.6));
+      chrome.storage.local.set({ warmLatency });
+    } else {
+      coldLatency = Math.max(0, Math.min(900, coldLatency + errMs * 0.6));
+      chrome.storage.local.set({ coldLatency });
+    }
+    console.log(`[Syncphony] start error ${errMs.toFixed(0)}ms → ` +
+                `${startWasWarm ? 'warm' : 'cold'} latency now ` +
+                `${(startWasWarm ? warmLatency : coldLatency).toFixed(0)}ms`);
     polish();
   }
 

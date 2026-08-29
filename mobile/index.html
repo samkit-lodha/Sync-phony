@@ -463,13 +463,18 @@
   let startReadyTimer = null;
   let startPollTimer  = null;
   let startOnTime     = true;
-  let playLatency     = 250;  // iframe hop + mobile decoder spin-up, calibrated below
+  // Two regimes, two estimates — see the note in extension/content.js. The gap is
+  // wider here: an iframe cue plus a mobile decoder is far slower cold than a phone
+  // resuming a player it already had paused and buffered.
+  let warmLatency     = 80;
+  let coldLatency     = 250;
+  let startWasWarm    = false;
   let seekObserved    = 300;  // ms from seekTo to the seek landing — measured too
 
   const WATCHDOG_TIMEOUT = 600;
   // The lead cannot be a constant. A start is released only once the seek has
-  // landed, and sound only arrives playLatency after that — so if the lead is
-  // shorter than seek + playLatency, play() is necessarily called after the instant
+  // landed, and sound only arrives coldLatency after that — so if the lead is
+  // shorter than seek + coldLatency, play() is necessarily called after the instant
   // it was aiming at. The start is then structurally late, startOnTime goes false,
   // and the latency estimator stops learning: it pins at the boundary and stays
   // there however many starts follow. Size the lead from what this device actually
@@ -510,18 +515,25 @@
   const DRIFT_REPORT_MS  = 2000;
   // Correction is held off for this long after a start so measureStartError can read
   // the raw error. Without the hold the trim eats the very quantity the measurement
-  // exists to read, and playLatency converges to less than the truth, start after
+  // exists to read, and the estimate converges to less than the truth, start after
   // start — it never learns the latency it is there to cancel.
   const START_MEASURE    = 1200;   // longer than the extension: the iframe hop is slower
   // A start needs no seek if we already sit where the host is resuming from.
   const FAST_START_TOL   = 0.30;   // a little looser than the extension: estimatedYTTime
                                    // is extrapolated between infoDelivery reports
-  const FAST_START_LATE  = 500;
+  // Small enough that the residual can be trimmed rather than seeked away — see the
+  // note in extension/content.js. Higher than the extension's only because the
+  // iframe command hop is slower and more variable.
+  const FAST_START_LATE  = 180;
 
   // This device's play latency is a hardware property, not a session one.
   try {
-    const saved = Number(localStorage.getItem('sp_playLatency'));
-    if (Number.isFinite(saved) && saved > 0) playLatency = saved;
+    const w = Number(localStorage.getItem('sp_warmLatency'));
+    const c = Number(localStorage.getItem('sp_coldLatency'));
+    if (Number.isFinite(w) && w > 0) warmLatency = w;
+    if (Number.isFinite(c) && c > 0) coldLatency = c;
+    // The old single estimate is not carried over — it was measured across both
+    // regimes and belongs to neither.
   } catch {}
 
   // ── Elements ──
@@ -1268,13 +1280,14 @@
     const delta = estimatedYTTime() - pos;
     if (Math.abs(delta) > FAST_START_TOL) return false;
 
-    const startAt = hostT0 + delta * 1000 - playLatency;
+    const startAt = hostT0 + delta * 1000 - warmLatency;
     const wait    = startAt - Date.now();
     if (wait < -FAST_START_LATE) return false;
 
     abortStart();
-    starting    = true;
-    startOnTime = wait > -50;
+    starting     = true;
+    startWasWarm = true;
+    startOnTime  = wait > -50;
     startTimer  = setTimeout(() => {
       ytCommand('playVideo');
       starting = false;
@@ -1290,20 +1303,21 @@
   function armStart(pos, hostT0) {
     abortStart();
     if (!tapUnlocked) return;      // can't drive the player until the user taps
-    starting = true;
+    starting     = true;
+    startWasWarm = false;
 
     // Bounded, and deliberately NOT fed by seekObserved. The start seeks AHEAD into
     // territory that is not buffered yet, so the further ahead it aims, the longer
     // that seek takes — feeding that back into the lead makes every start aim
     // further than the last, and slower still. On MSE, where seek cost grows with
     // distance, that loop runs away and every start rebuffers worse than the last.
-    // playLatency is bounded and independent of seek distance, so it is safe.
+    // coldLatency is bounded and independent of seek distance, so it is safe.
     const lead      = Math.min(MAX_START_LEAD,
-                               Math.max(MIN_START_LEAD, playLatency + LEAD_MARGIN));
+                               Math.max(MIN_START_LEAD, coldLatency + LEAD_MARGIN));
     const targetPos = pos + (Date.now() - hostT0) / 1000 + lead / 1000;
     // Wall-clock instant the host itself reaches targetPos, pulled forward by how
     // long this device takes to turn playVideo into audible sound.
-    const startAt   = hostT0 + (targetPos - pos) * 1000 - playLatency;
+    const startAt   = hostT0 + (targetPos - pos) * 1000 - coldLatency;
 
     ytCommand('pauseVideo');
     ytCommand('seekTo', [targetPos, true]);
@@ -1359,9 +1373,16 @@
     const errMs    = (expected - estimatedYTTime()) * 1000;   // positive = we are behind
     if (Math.abs(errMs) > 2000) return;                       // a seek intervened; ignore
 
-    playLatency = Math.max(0, Math.min(1200, playLatency + errMs * 0.6));
-    try { localStorage.setItem('sp_playLatency', String(Math.round(playLatency))); } catch {}
-    console.log(`[Syncphony] start error ${errMs.toFixed(0)}ms → playLatency now ${playLatency.toFixed(0)}ms`);
+    if (startWasWarm) {
+      warmLatency = Math.max(0, Math.min(600, warmLatency + errMs * 0.6));
+      try { localStorage.setItem('sp_warmLatency', String(Math.round(warmLatency))); } catch {}
+    } else {
+      coldLatency = Math.max(0, Math.min(1600, coldLatency + errMs * 0.6));
+      try { localStorage.setItem('sp_coldLatency', String(Math.round(coldLatency))); } catch {}
+    }
+    console.log(`[Syncphony] start error ${errMs.toFixed(0)}ms → ` +
+                `${startWasWarm ? 'warm' : 'cold'} latency now ` +
+                `${(startWasWarm ? warmLatency : coldLatency).toFixed(0)}ms`);
   }
 
   function startNudge(rate) {
