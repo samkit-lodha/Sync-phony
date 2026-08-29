@@ -262,6 +262,39 @@ actively waiting on. Listeners also report on a timer when no heartbeats are flo
 which is exactly the moment the roster matters most: everyone loading a new piece and
 nobody playing yet.
 
+## Handing over the host role
+
+The host can pass the room to a listener, and a listener can take over a room whose
+host has gone. Both end in the same atomic swap.
+
+**Nomination.** The host picks a listener from the roster and they get 15 seconds to
+accept or decline, on the badge as well as in the popup — the nominee may not have
+the popup open. The host can cancel, and "Leave the room after handing over" makes it
+a clean exit rather than two steps.
+
+**Claiming.** While the host is absent — inside the grace window before the room
+closes — eligible listeners see "Take over as host". Deliberately a button rather
+than automatic promotion: the room should be picked up by whoever is actually at
+their laptop, not by whichever socket the server happened to choose. Only one wins;
+the second claim arrives to a room that has a host again.
+
+Eligibility is enforced on the server, not merely greyed out in the UI: a client
+asking to be promoted is not evidence that it should be. **Phones can never host** —
+`mobile/index.html` has no player-state path at all — and a listener must be `ready`
+and on the room's video, because the host *defines* what the room plays. Promote
+someone browsing elsewhere and the room's video becomes theirs, dragging everyone
+after it.
+
+The swap has no intermediate state with no host. Listeners are sent `host_changing`
+first so they hold position rather than letting their watchdogs fire, and because the
+new host was a listener a moment earlier, its position already *is* the room's
+position — so playback need not break at all. The old host adopts the first heartbeat
+rather than treating it as a fresh transition, which would otherwise pre-buffer and
+restart audio that was already correct.
+
+A host whose room was claimed while they were away rejoins as a listener and is told
+why, rather than failing to connect against a room that already has a host.
+
 ## Room lifetime
 
 The host can end a session outright — **End session for everyone** in the popup,

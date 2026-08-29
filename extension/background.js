@@ -9,6 +9,48 @@ let peerCount = 0;
 let lastRoomSync = null;   // most recent room-wide report, for a popup opened later
 let hostPresent  = true;   // false while the host is missing but the room still stands
 let roomVideo    = null;   // { videoId, title } the room is playing, per the host
+let myId         = null;   // our own listener label, assigned by the server
+let leaveAfterHandover = false;   // "Hand over & leave" asked for
+
+// ─── Waiting for a room that does not exist yet ─────────────────────────────
+// Only a host creates a room, so a listener can legitimately arrive first — the
+// share link is meant to be handed out in advance, and after a host outage every
+// evicted listener tries to come back at once. The join is therefore retried rather
+// than failed: without this a client sits socket-connected but in no room, looking
+// perfectly healthy, with nothing retrying and no way back.
+const JOIN_RETRY_MS    = 3000;
+const JOIN_PATIENCE_MS = 60000;   // past this, it is more likely a typo than a wait
+let joinRetryTimer = null;
+let waitingSince   = 0;
+
+function startWaitingForRoom() {
+  if (!waitingSince) waitingSince = Date.now();
+  notifyWaiting();
+  if (joinRetryTimer) return;
+  joinRetryTimer = setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      send({ type: 'join', room: roomCode, role, client: 'extension' });
+    }
+    notifyWaiting();
+  }, JOIN_RETRY_MS);
+}
+
+function stopWaitingForRoom() {
+  clearInterval(joinRetryTimer);
+  joinRetryTimer = null;
+  waitingSince   = 0;
+}
+
+function notifyWaiting() {
+  const msg = {
+    type: 'waiting_for_room',
+    room: roomCode,
+    waitedMs: waitingSince ? Date.now() - waitingSince : 0,
+    patienceMs: JOIN_PATIENCE_MS,
+  };
+  sendToPopup(msg);
+  broadcastToTabs(msg);
+}
 
 // ─── Auto-follow ────────────────────────────────────────────────────────────
 // Following the host is the whole point of joining, so a listener's tab is moved
@@ -259,6 +301,7 @@ function connect(url, code, r) {
 
 function disconnect() {
   clearSession();
+  stopWaitingForRoom();
   lastFollowedId = null;
   stopPresenceWatch();
   lastRoomSync = null;
@@ -415,6 +458,8 @@ function handleMessage(msg) {
 
     case 'room_joined': {
       console.log('[Syncphony] Room joined, peers:', msg.peerCount);
+      myId = msg.id || myId;
+      stopWaitingForRoom();
       peerCount = msg.peerCount;
       const roomMsg = { type: 'room_joined', room: roomCode, peerCount: msg.peerCount, role };
       broadcastToTabs(roomMsg);
@@ -464,6 +509,72 @@ function handleMessage(msg) {
         followAttempts = 0;
         lastFollowAt   = 0;
         followRoomVideo();
+      }
+      break;
+    }
+
+    // ─── Handing over the host role ─────────────────────────────────────────
+    // The swap is about to happen; tabs hold position instead of pausing.
+    case 'host_changing':
+      broadcastToTabs({ type: 'host_changing' });
+      break;
+
+    case 'host_changed': {
+      const becameHost = msg.hostId === myId;
+      const wasHost    = msg.previousHostId === myId;
+      role = becameHost ? 'admin' : 'peer';
+      console.log('[Syncphony] Host is now', msg.hostId, becameHost ? '(us)' : '');
+
+      if (becameHost) {
+        startAdminHeartbeat();
+        stopPresenceWatch();
+      } else {
+        clearInterval(heartbeatInterval);
+        heartbeatInterval = null;
+        if (wasHost) startPresenceWatch();
+      }
+      saveSession();   // the role is part of what a revived worker must restore
+
+      const notice = { type: 'role_changed', role, hostId: msg.hostId,
+                       previousHostId: msg.previousHostId, becameHost, wasHost };
+      broadcastToTabs(notice);
+      sendToPopup(notice);
+
+      // "Hand over & leave" is finished only once the swap has actually landed.
+      if (wasHost && leaveAfterHandover) {
+        leaveAfterHandover = false;
+        setTimeout(disconnect, 300);
+      }
+      break;
+    }
+
+    case 'host_offer':
+    case 'host_offer_cancelled':
+    case 'host_offer_expired':
+    case 'host_offer_declined':
+      broadcastToTabs(msg);
+      sendToPopup(msg);
+      break;
+
+    case 'error': {
+      // The room is not there yet. Wait for it rather than failing — see the note
+      // beside startWaitingForRoom.
+      if (msg.code === 'no_such_room') {
+        startWaitingForRoom();
+        break;
+      }
+      // A host whose room was claimed while they were away should come back as a
+      // listener rather than sit there failing to connect.
+      if (msg.code === 'admin_taken' && role === 'admin') {
+        console.log('[Syncphony] Someone else is hosting — rejoining as a listener');
+        role = 'peer';
+        saveSession();
+        send({ type: 'join', room: roomCode, role, client: 'extension' });
+        startPresenceWatch();
+        sendToPopup({ type: 'demoted_on_join', message: msg.message });
+        broadcastToTabs({ type: 'role_changed', role, becameHost: false, wasHost: true });
+      } else {
+        sendToPopup(msg);
       }
       break;
     }
@@ -560,7 +671,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           state: msg.state,
           // localT was taken alongside msg.pos in the content script; fall back to
           // now if an older content script is still loaded in the tab.
-          t:     (msg.localT || Date.now()) + clockOffsetNow()
+          t:     (msg.localT || Date.now()) + clockOffsetNow(),
+          hidden: msg.hidden === true
         });
       }
       break;
@@ -592,6 +704,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // Host ending the session for everyone. The server answers with room_closed,
     // which tears this end down through the same path as any other close; the
     // timeout is only there so a lost socket cannot leave the popup stuck.
+    // From the popup: offer the role to one listener.
+    case 'nominate': {
+      leaveAfterHandover = msg.alsoLeave === true;
+      send({ type: 'nominate', targetId: msg.targetId });
+      sendResponse({ ok: true });
+      break;
+    }
+
+    case 'nominate_cancel': {
+      leaveAfterHandover = false;
+      send({ type: 'nominate_cancel' });
+      sendResponse({ ok: true });
+      break;
+    }
+
+    // From the badge or popup: the nominee answering.
+    case 'nominate_response': {
+      send({ type: 'nominate_response', accept: msg.accept === true });
+      sendResponse({ ok: true });
+      break;
+    }
+
+    // From the popup: taking over a room whose host is absent.
+    case 'claim': {
+      send({ type: 'claim' });
+      sendResponse({ ok: true });
+      break;
+    }
+
     case 'close_room': {
       if (role === 'admin') {
         send({ type: 'close_room' });
@@ -612,6 +753,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         clockConfident:   clockCommits >= 2,
         peerCount,
         hostPresent,
+        myId,
+        waitingForRoom: waitingSince ? { room: roomCode, waitedMs: Date.now() - waitingSince,
+                                         patienceMs: JOIN_PATIENCE_MS } : null,
         roomVideo,
         autoFollow,
         roomSync:         lastRoomSync

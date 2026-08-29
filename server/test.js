@@ -120,6 +120,9 @@ async function testPhase2() {
   } catch(e) { fail('Admin receives peer_count update', e.message); }
 
   try {
+    const otherAdmin = await openWS();
+    send(otherAdmin, { type: 'join', room: 'other-room', role: 'admin' });
+    await waitFor(otherAdmin, m => m.type === 'room_joined');
     const other = await openWS();
     send(other, { type: 'join', room: 'other-room', role: 'peer' });
     await waitFor(other, m => m.type === 'room_joined');
@@ -129,7 +132,7 @@ async function testPhase2() {
     await sleep(400);
     if (!got) pass('Room isolation — heartbeats stay in room');
     else fail('Room isolation', 'heartbeat leaked to other room');
-    close(other);
+    close(other); close(otherAdmin);
   } catch(e) { fail('Room isolation', e.message); }
 
   try {
@@ -211,13 +214,22 @@ async function testPhase4() {
     const admin = await openWS(), peer = await openWS();
     send(admin,{type:'join',room:'dc1',role:'admin'}); send(peer,{type:'join',room:'dc1',role:'peer'});
     await waitFor(admin,m=>m.type==='room_joined'); await waitFor(peer,m=>m.type==='room_joined');
-    const p = waitFor(peer, m=>m.type==='heartbeat'&&m.state==='paused', 3000);
+    // The host going away is announced, not faked as a heartbeat. It used to send
+    // {pos: 0, state: 'paused'}, which listeners seeked to — throwing the room's
+    // position away and restarting the piece from the beginning for whoever took
+    // over. The server does not track position and must not invent one.
+    const told = waitFor(peer, m=>m.type==='host_status' && m.present===false, 3000);
+    let invented = false;
+    peer.on('message', raw => {
+      try { const m = JSON.parse(raw); if (m.type==='heartbeat' && m.pos===0) invented = true; } catch {}
+    });
     admin.terminate();
-    const msg = await p;
-    if (msg.state==='paused') pass('Admin crash → peers get pause signal');
-    else fail('Admin crash → peers get pause signal');
+    const msg = await told;
+    await sleep(400);
+    if (!invented && msg.graceMs > 0) pass('Admin crash → peers told, with no invented position', `grace ${msg.graceMs}ms`);
+    else fail('Admin crash → peers told, with no invented position', `invented=${invented}`);
     close(peer);
-  } catch(e) { fail('Admin crash → peers get pause signal', e.message); }
+  } catch(e) { fail('Admin crash → peers told, with no invented position', e.message); }
   await sleep(300);
 
   try {
@@ -305,13 +317,40 @@ async function testPhase5() {
   } catch(e) { fail('Missing join fields handled gracefully', e.message); }
 
   try {
+    // A listener must not be able to conjure a room out of a mistyped code. It used
+    // to succeed, leaving them apparently connected and waiting for a host who was
+    // in a different room entirely, with nothing to tell them so.
     const ws = await openWS();
-    const h1 = await httpGet(HEALTH_URL);
-    send(ws, { type:'join', room:'mobile-test', role:'peer' });
-    await waitFor(ws, m=>m.type==='room_joined');
-    pass('Mobile peer (no admin) joins room without error');
+    const before = (await httpGet(HEALTH_URL)).rooms;
+    const err = waitFor(ws, m=>m.type==='error' && m.code==='no_such_room', 3000);  // armed BEFORE sending
+    send(ws, { type:'join', room:'definitely-not-a-room', role:'peer' });
+    await err;
+    const after = (await httpGet(HEALTH_URL)).rooms;
+    if (after === before) pass('A listener cannot create a room by mistyping the code');
+    else fail('A listener cannot create a room by mistyping the code', `rooms ${before} -> ${after}`);
     close(ws);
-  } catch(e) { fail('Mobile peer joins room without admin', e.message); }
+  } catch(e) { fail('A listener cannot create a room by mistyping the code', e.message); }
+
+  try {
+    // ...but joining a real room whose host has stepped out is still fine. It has to
+    // still have a listener in it: an EMPTY room is deleted the moment its host
+    // leaves, since there is nobody left for the grace window to protect.
+    const admin = await openWS(), stayer = await openWS();
+    send(admin,  { type:'join', room:'held-room', role:'admin' });
+    send(stayer, { type:'join', room:'held-room', role:'peer' });
+    await waitFor(admin,  m=>m.type==='room_joined');
+    await waitFor(stayer, m=>m.type==='room_joined');
+    const gone = waitFor(stayer, m=>m.type==='host_status' && m.present===false, 3000);
+    close(admin);
+    await gone;
+
+    const late = await openWS();
+    const joined = waitFor(late, m=>m.type==='room_joined', 3000);
+    send(late, { type:'join', room:'held-room', role:'peer' });
+    await joined;
+    pass('A listener can still join a room whose host is briefly away');
+    close(late); close(stayer);
+  } catch(e) { fail('A listener can still join a room whose host is briefly away', e.message); }
 }
 
 // ─── Phase 6 — Room sync reporting ───────────────────────────────────────────
@@ -390,6 +429,9 @@ async function testPhase6() {
 
   try {
     const peerA = await openWS(), peerB = await openWS();
+    const owner = await openWS();
+    send(owner, { type:'join', room:'sync-e', role:'admin' });
+    await waitFor(owner, m=>m.type==='room_joined');
     send(peerA, { type:'join', room:'sync-e', role:'peer' });
     send(peerB, { type:'join', room:'sync-e', role:'peer' });
     await waitFor(peerA, m=>m.type==='room_joined');
@@ -403,7 +445,7 @@ async function testPhase6() {
     await sleep(1500);
     if (!leaked) pass('room_sync is not broadcast to peers');
     else fail('room_sync is not broadcast to peers', 'a peer received it');
-    close(peerA); close(peerB);
+    close(peerA); close(peerB); close(owner);
   } catch(e) { fail('room_sync is not broadcast to peers', e.message); }
 }
 
@@ -851,6 +893,190 @@ async function testPhase11() {
   } catch(e) { fail('A listener cannot end the room', e.message); }
 }
 
+// ─── Phase 12 — Handing over the host role ───────────────────────────────────
+async function testPhase12() {
+  phase('Phase 12 — Host Handover');
+
+  // A listener is only eligible once it has said it is ready, so every setup here
+  // has to establish that first — the same rule the UI greys rows out by.
+  const ready = (ws) => send(ws, { type:'drift', ms:5, state:'ready', ready:true });
+
+  const room = async (name, peers=1, opts={}) => {
+    const admin = await openWS();
+    send(admin, { type:'join', room:name, role:'admin' });
+    await waitFor(admin, m=>m.type==='room_joined');
+    const ps = [];
+    for (let i=0;i<peers;i++) {
+      const p = await openWS();
+      send(p, { type:'join', room:name, role:'peer', client: opts.client || 'extension' });
+      const j = await waitFor(p, m=>m.type==='room_joined');
+      p.id = j.id;
+      if (opts.notReady !== true) ready(p);
+      ps.push(p);
+    }
+    await sleep(300);
+    return { admin, ps };
+  };
+
+  try {
+    const { admin, ps:[p1] } = await room('ho-a', 1);
+    const offer = waitFor(p1, m=>m.type==='host_offer', 3000);
+    send(admin, { type:'nominate', targetId: p1.id });
+    const o = await offer;
+    if (o.expiresIn > 0) pass('Nomination reaches the chosen listener', `expires in ${o.expiresIn}ms`);
+    else fail('Nomination reaches the chosen listener', JSON.stringify(o));
+    close(admin); close(p1);
+  } catch(e) { fail('Nomination reaches the chosen listener', e.message); }
+  await sleep(200);
+
+  try {
+    const { admin, ps:[p1] } = await room('ho-b', 1);
+    const changed = waitFor(p1, m=>m.type==='host_changed', 4000);
+    send(admin, { type:'nominate', targetId: p1.id });
+    await waitFor(p1, m=>m.type==='host_offer', 3000);
+    send(p1, { type:'nominate_response', accept:true });
+    const c = await changed;
+    if (c.hostId === p1.id) pass('Accepting swaps the host', `${c.previousHostId} -> ${c.hostId}`);
+    else fail('Accepting swaps the host', JSON.stringify(c));
+
+    // The swap must be real, not cosmetic: the new host's heartbeats are relayed
+    // and the old host's are ignored.
+    const beat = waitFor(admin, m=>m.type==='heartbeat' && m.pos===42, 3000);
+    send(p1, { type:'heartbeat', pos:42, state:'playing', t:Date.now() });
+    await beat;
+    pass('The new host drives the room');
+    close(admin); close(p1);
+  } catch(e) { fail('Accepting swaps the host', e.message); }
+  await sleep(200);
+
+  try {
+    const { admin, ps:[p1] } = await room('ho-c', 1);
+    const declined = waitFor(admin, m=>m.type==='host_offer_declined', 4000);
+    send(admin, { type:'nominate', targetId: p1.id });
+    await waitFor(p1, m=>m.type==='host_offer', 3000);
+    send(p1, { type:'nominate_response', accept:false });
+    await declined;
+    // and the room is unchanged
+    const beat = waitFor(p1, m=>m.type==='heartbeat' && m.pos===7, 3000);
+    send(admin, { type:'heartbeat', pos:7, state:'playing', t:Date.now() });
+    await beat;
+    pass('Declining leaves the host in place');
+    close(admin); close(p1);
+  } catch(e) { fail('Declining leaves the host in place', e.message); }
+  await sleep(200);
+
+  try {
+    const { admin, ps:[p1] } = await room('ho-d', 1, { client:'mobile' });
+    const err = waitFor(admin, m=>m.type==='error' && m.code==='cannot_host', 3000);
+    send(admin, { type:'nominate', targetId: p1.id });
+    await err;
+    pass('A phone cannot be made host');
+    close(admin); close(p1);
+  } catch(e) { fail('A phone cannot be made host', e.message); }
+  await sleep(200);
+
+  try {
+    const { admin, ps:[p1] } = await room('ho-e', 1, { notReady:true });
+    const err = waitFor(admin, m=>m.type==='error' && m.code==='cannot_host', 3000);
+    send(admin, { type:'nominate', targetId: p1.id });
+    await err;
+    pass('A listener that is not ready cannot be made host');
+    close(admin); close(p1);
+  } catch(e) { fail('A listener that is not ready cannot be made host', e.message); }
+  await sleep(200);
+
+  try {
+    const { admin, ps:[p1, p2] } = await room('ho-f', 2);
+    let leaked = false;
+    p2.on('message', raw => { try { if (JSON.parse(raw).type==='host_offer') leaked = true; } catch {} });
+    send(p1, { type:'nominate', targetId: p2.id });   // a listener trying to nominate
+    await sleep(700);
+    if (!leaked) pass('Only the host can nominate');
+    else fail('Only the host can nominate', 'a peer-sent nomination was delivered');
+    close(admin); close(p1); close(p2);
+  } catch(e) { fail('Only the host can nominate', e.message); }
+  await sleep(200);
+
+  try {
+    // Claiming is for a room whose host is absent, and only then.
+    const { admin, ps:[p1] } = await room('ho-g', 1);
+    const err = waitFor(p1, m=>m.type==='error' && m.code==='host_present', 3000);
+    send(p1, { type:'claim' });
+    await err;
+    pass('A room with a host present cannot be claimed');
+    close(admin); close(p1);
+  } catch(e) { fail('A room with a host present cannot be claimed', e.message); }
+  await sleep(200);
+
+  try {
+    const { admin, ps:[p1, p2] } = await room('ho-h', 2);
+    const gone = waitFor(p1, m=>m.type==='host_status' && m.present===false, 3000);
+    close(admin);
+    await gone;
+
+    const changed = waitFor(p1, m=>m.type==='host_changed', 4000);
+    send(p1, { type:'claim' });
+    const c = await changed;
+
+    // The second claim arrives to a room that already has a host again.
+    const err = waitFor(p2, m=>m.type==='error' && m.code==='host_present', 3000);
+    send(p2, { type:'claim' });
+    await err;
+    if (c.hostId === p1.id) pass('A listener can claim an abandoned room, and only one wins');
+    else fail('A listener can claim an abandoned room, and only one wins', JSON.stringify(c));
+    close(p1); close(p2);
+  } catch(e) { fail('A listener can claim an abandoned room, and only one wins', e.message); }
+  await sleep(300);
+
+  try {
+    // Claiming must call off the pending close, or the room dies under its new host.
+    const { admin, ps:[p1] } = await room('ho-i', 1);
+    const gone = waitFor(p1, m=>m.type==='host_status' && m.present===false, 3000);
+    close(admin);
+    await gone;
+    send(p1, { type:'claim' });
+    await waitFor(p1, m=>m.type==='host_changed', 4000);
+
+    let closed = false;
+    p1.on('message', raw => { try { if (JSON.parse(raw).type==='room_closed') closed = true; } catch {} });
+    await sleep(3500);   // well past the grace window the tests run with
+    if (!closed) pass('Claiming cancels the pending room close');
+    else fail('Claiming cancels the pending room close', 'the room closed anyway');
+    close(p1);
+  } catch(e) { fail('Claiming cancels the pending room close', e.message); }
+  await sleep(200);
+
+  try {
+    // The original host reconnecting after a claim must be told why, in a way the
+    // client can act on rather than a bare string.
+    const { admin, ps:[p1] } = await room('ho-j', 1);
+    const gone = waitFor(p1, m=>m.type==='host_status' && m.present===false, 3000);
+    close(admin);
+    await gone;
+    send(p1, { type:'claim' });
+    await waitFor(p1, m=>m.type==='host_changed', 4000);
+
+    const back = await openWS();
+    const err = waitFor(back, m=>m.type==='error' && m.code==='admin_taken', 3000);
+    send(back, { type:'join', room:'ho-j', role:'admin' });
+    await err;
+    pass('A returning host is told the room was taken over');
+    close(back); close(p1);
+  } catch(e) { fail('A returning host is told the room was taken over', e.message); }
+  await sleep(200);
+
+  try {
+    const { admin, ps:[p1] } = await room('ho-k', 1);
+    send(admin, { type:'nominate', targetId: p1.id });
+    await waitFor(p1, m=>m.type==='host_offer', 3000);
+    const cancelled = waitFor(p1, m=>m.type==='host_offer_cancelled', 3000);
+    send(admin, { type:'nominate_cancel' });
+    await cancelled;
+    pass('The host can cancel a pending offer');
+    close(admin); close(p1);
+  } catch(e) { fail('The host can cancel a pending offer', e.message); }
+}
+
 function printSummary() {
   const total  = results.length;
   const passed = results.filter(r=>r.ok).length;
@@ -881,6 +1107,7 @@ async function main() {
   await testPhase9();
   await testPhase10();
   await testPhase11();
+  await testPhase12();
   printSummary();
   process.exit(results.every(r=>r.ok) ? 0 : 1);
 }

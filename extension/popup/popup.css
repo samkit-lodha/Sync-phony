@@ -100,6 +100,43 @@ input[type="text"]::placeholder { color: #555; }
 }
 .follow-toggle input { accent-color: #22c55e; cursor: pointer; }
 
+/* Host handover */
+.host-offer {
+  background: rgba(249,115,22,0.1); border: 1px solid rgba(249,115,22,0.45);
+  border-radius: 8px; padding: 10px 12px;
+}
+.offer-text { font-size: 12px; line-height: 1.5; margin-bottom: 8px; }
+.offer-actions { display: flex; gap: 8px; }
+.btn-accept, .btn-decline {
+  flex: 1; border-radius: 6px; padding: 6px; font-size: 12px; font-weight: 600;
+  cursor: pointer; background: transparent;
+}
+.btn-accept  { border: 1px solid #22c55e; color: #22c55e; }
+.btn-decline { border: 1px solid #777; color: #aaa; }
+
+.claim-box {
+  background: rgba(249,115,22,0.08); border: 1px solid rgba(249,115,22,0.35);
+  border-radius: 8px; padding: 10px 12px;
+}
+.claim-text { font-size: 12px; line-height: 1.5; margin-bottom: 8px; color: #ddd; }
+.btn-claim {
+  width: 100%; background: #f97316; color: #fff; border: none; border-radius: 6px;
+  padding: 7px; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+
+.pending-offer {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-top: 9px; padding-top: 9px; border-top: 1px solid rgba(249,115,22,0.2);
+  font-size: 11px; color: #ccc;
+}
+
+.btn-makehost {
+  background: transparent; border: 1px solid #f97316; color: #f97316;
+  border-radius: 5px; padding: 2px 7px; font-size: 10px; cursor: pointer;
+  margin-left: 6px; flex-shrink: 0;
+}
+.row-why { font-size: 10px; color: #555; margin-left: 6px; flex-shrink: 0; }
+
 /* Wrong-video warning */
 .video-warn {
   background: rgba(239,68,68,0.09); border: 1px solid rgba(239,68,68,0.35);
@@ -129,6 +166,12 @@ input[type="text"]::placeholder { color: #555; }
 .sync-row-ms.bad  { color: #ef4444; }
 .sync-row-ms.none { color: #555; font-weight: 400; }
 .sync-empty { padding: 8px 12px; color: #555; font-size: 11px; border-top: 1px solid #222; }
+
+.waiting-msg {
+  background: rgba(249,115,22,0.08); border: 1px solid rgba(249,115,22,0.3);
+  border-radius: 7px; padding: 8px 10px; font-size: 11px; line-height: 1.5;
+  color: #e8b98c; text-align: center;
+}
 
 .error-msg { color: #ef4444; font-size: 11px; text-align: center; min-height: 16px; }
 .hidden { display: none !important; }

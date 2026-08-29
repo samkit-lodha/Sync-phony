@@ -454,6 +454,7 @@
   let lastReportedReady = null;
   let lastHeartbeatAt = 0;
   let statusPoller    = null;
+  let joinRetryTimer  = null;
   let startSettleUntil = 0;
 
   // Scheduled start
@@ -1005,6 +1006,7 @@
       }
 
       case 'room_joined': {
+        clearTimeout(joinRetryTimer);
         clearInterval(statusPoller);
         statusPoller = setInterval(reportStatus, 1000);
         setStatus('connected', 'Connected');
@@ -1058,6 +1060,19 @@
       }
 
       case 'error': {
+        // The room is not there yet. A phone opening the share link before the host
+        // has started is the normal case, not a failure — wait for it.
+        if (msg.code === 'no_such_room') {
+          setStatus('connecting', 'Waiting');
+          showSyncBar('waiting', `Waiting for the host to start "${roomCode}"…`, '');
+          clearTimeout(joinRetryTimer);
+          joinRetryTimer = setTimeout(() => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'join', room: roomCode, role: 'peer', client: 'mobile' }));
+            }
+          }, 3000);
+          break;
+        }
         showError(msg.message);
         break;
       }

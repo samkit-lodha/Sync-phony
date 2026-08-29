@@ -29,11 +29,78 @@ let nextClientId = 1;
 // mid-performance and make everyone rejoin by hand, which is worse than the stale
 // state it fixes. Hold the room briefly, tell the listeners the host is missing,
 // and only close if the host really does not come back. Set to 0 for immediate.
-const ADMIN_GRACE_MS = Number(process.env.ADMIN_GRACE_MS ?? 10000);
+// Long enough for a human to notice the host has gone, read the offer, and decide.
+// Ten seconds was sized for "did the host's WiFi blink?"; now that someone can take
+// the room over in this window, it has to be long enough to actually be used.
+const ADMIN_GRACE_MS = Number(process.env.ADMIN_GRACE_MS ?? 30000);
 
 // YouTube ids are 11 characters of an unreserved alphabet. Validated rather than
 // trusted: this string is echoed to every listener and used to build a URL.
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+// ─── Handing over the host role ───────────────────────────────────────────────
+const OFFER_TIMEOUT_MS = 15000;
+
+// The host defines what the room plays, so promoting the wrong listener does not
+// merely fail — it redefines the room's video to whatever that person is watching
+// and drags everyone there. Enforced here rather than only in the UI: a client
+// asking to be promoted is not evidence that it should be.
+function canHost(peer) {
+  if (!peer || peer.readyState !== 1) return false;
+  if (peer.meta.client === 'mobile') return false;   // no player-state path at all
+  const d = peer.meta.drift;
+  if (!d || d.ready !== true) return false;
+  return (Date.now() - d.at) <= REPORT_STALE_MS;
+}
+
+function clearOffer(room) {
+  if (!room || !room.offer) return;
+  clearTimeout(room.offer.timer);
+  room.offer = null;
+}
+
+// Swap the admin slot in one step, with no moment in between where the room has no
+// host. The new host is already in sync — it was a listener a line ago — so its
+// position IS the room's position, and playback need not break at all.
+function promote(roomCode, incoming) {
+  const room = rooms.get(roomCode);
+  if (!room) return false;
+  const outgoing = room.admin;
+
+  // Warned first, so listeners hold position rather than letting their watchdogs
+  // fire during the changeover.
+  broadcastToPeers(room, { type: 'host_changing' });
+  if (outgoing && outgoing.readyState === 1) send(outgoing, { type: 'host_changing' });
+
+  room.peers.delete(incoming);
+  incoming.meta.role  = 'admin';
+  incoming.meta.drift = null;      // it is no longer a listener with a drift figure
+  room.admin = incoming;
+
+  if (outgoing && outgoing.readyState === 1) {
+    outgoing.meta.role = 'peer';
+    room.peers.add(outgoing);
+  }
+
+  // There is a host again, so any pending close is off.
+  clearTimeout(room.closeTimer);
+  room.closeTimer = null;
+  clearOffer(room);
+
+  const notice = {
+    type: 'host_changed',
+    hostId: incoming.meta.id,
+    previousHostId: outgoing ? outgoing.meta.id : null,
+  };
+  send(incoming, notice);
+  broadcastToPeers(room, notice);
+  broadcastToPeers(room, { type: 'host_status', present: true });
+
+  room.lastSyncJson = null;   // the roster changed shape; send it in full
+  console.log(`[*] Room "${roomCode}" host is now ${incoming.meta.id}` +
+              (outgoing ? ` (was ${outgoing.meta.id})` : ' (claimed — no host was present)'));
+  return true;
+}
 
 // ─── HTTP server ──────────────────────────────────────────────────────────────
 const http = createServer((req, res) => {
@@ -106,12 +173,24 @@ function handleMessage(ws, msg) {
       if (typeof msg.client === 'string') ws.meta.client = msg.client.slice(0, 16);
       removeFromRoom(ws);
 
-      if (!rooms.has(room)) rooms.set(room, { admin: null, peers: new Set(), closeTimer: null, video: null, lastSyncJson: null });
+      // Only a host creates a room. A listener joining one that does not exist has
+      // almost always mistyped the code, and letting them conjure an empty room
+      // means they sit there apparently connected, waiting for a host who is in a
+      // different room entirely, with nothing to tell them so.
+      if (role !== 'admin' && !rooms.has(room)) {
+        send(ws, { type: 'error', code: 'no_such_room',
+                   message: `No room called "${room}". Check the code with the host.` });
+        return;
+      }
+      if (!rooms.has(room)) rooms.set(room, { admin: null, peers: new Set(), closeTimer: null, video: null, lastSyncJson: null, offer: null });
       const r = rooms.get(room);
 
       if (role === 'admin') {
         if (r.admin && r.admin !== ws && r.admin.readyState === 1) {
-          send(ws, { type: 'error', message: 'Room already has an admin' });
+          // Coded, because the caller can do something sensible about it: a host
+          // whose connection dropped and whose room was claimed while they were
+          // away should come back as a listener rather than sit there failing.
+          send(ws, { type: 'error', code: 'admin_taken', message: 'Someone else is hosting this room.' });
           return;
         }
         r.admin = ws;
@@ -162,6 +241,73 @@ function handleMessage(ws, msg) {
       break;
     }
 
+    // The host offering the role to one named listener.
+    case 'nominate': {
+      if (ws.meta.role !== 'admin' || !ws.meta.room) return;
+      const room = rooms.get(ws.meta.room);
+      if (!room || room.admin !== ws) return;
+
+      const target = [...room.peers].find(p => p.meta.id === msg.targetId);
+      if (!target)        return send(ws, { type: 'error', code: 'no_such_listener', message: 'That listener is no longer in the room.' });
+      if (!canHost(target)) return send(ws, { type: 'error', code: 'cannot_host', message: 'That listener cannot host yet.' });
+
+      clearOffer(room);
+      room.offer = {
+        target,
+        from: ws,
+        timer: setTimeout(() => {
+          if (!room.offer || room.offer.target !== target) return;
+          if (ws.readyState === 1)     send(ws, { type: 'host_offer_expired', targetId: target.meta.id });
+          if (target.readyState === 1) send(target, { type: 'host_offer_cancelled' });
+          clearOffer(room);
+        }, OFFER_TIMEOUT_MS),
+      };
+      send(target, { type: 'host_offer', fromId: ws.meta.id, expiresIn: OFFER_TIMEOUT_MS });
+      break;
+    }
+
+    case 'nominate_cancel': {
+      const room = rooms.get(ws.meta.room);
+      if (!room || !room.offer || room.offer.from !== ws) return;
+      if (room.offer.target.readyState === 1) send(room.offer.target, { type: 'host_offer_cancelled' });
+      clearOffer(room);
+      break;
+    }
+
+    case 'nominate_response': {
+      const room = rooms.get(ws.meta.room);
+      if (!room || !room.offer || room.offer.target !== ws) return;
+      const from = room.offer.from;
+      clearOffer(room);
+      if (msg.accept !== true) {
+        if (from.readyState === 1) send(from, { type: 'host_offer_declined', targetId: ws.meta.id });
+        break;
+      }
+      if (!canHost(ws)) {
+        if (from.readyState === 1) send(from, { type: 'error', code: 'cannot_host', message: 'That listener cannot host any more.' });
+        break;
+      }
+      promote(ws.meta.room, ws);
+      break;
+    }
+
+    // A listener taking over while the host is absent. Deliberate, not automatic:
+    // the room should be picked up by whoever is actually at their laptop, not by
+    // whichever socket the server happened to pick.
+    case 'claim': {
+      if (ws.meta.role !== 'peer' || !ws.meta.room) return;
+      const room = rooms.get(ws.meta.room);
+      if (!room) return;
+      if (room.admin && room.admin.readyState === 1) {
+        return send(ws, { type: 'error', code: 'host_present', message: 'The room already has a host.' });
+      }
+      if (!canHost(ws)) {
+        return send(ws, { type: 'error', code: 'cannot_host', message: 'You cannot host yet.' });
+      }
+      promote(ws.meta.room, ws);   // single-threaded: a second claim now sees a host
+      break;
+    }
+
     // The host ending the session outright, as opposed to merely disconnecting.
     // Leaving is provisional — the room is held in case they come straight back;
     // this is not. Everyone is evicted and the room ceases to exist, so joining the
@@ -200,7 +346,8 @@ function handleMessage(ws, msg) {
       if (ws.meta.role !== 'admin') return;
       const room = rooms.get(ws.meta.room);
       if (!room) return;
-      const relayMsg = JSON.stringify({ type: 'heartbeat', pos: msg.pos, state: msg.state, t: msg.t });
+      const relayMsg = JSON.stringify({ type: 'heartbeat', pos: msg.pos, state: msg.state, t: msg.t,
+                                        hidden: msg.hidden === true });
       room.peers.forEach(peer => { if (peer.readyState === 1) peer.send(relayMsg); });
       break;
     }
@@ -221,10 +368,14 @@ function removeFromRoom(ws) {
     if (room.admin !== ws) return;   // a stale socket losing a slot it no longer holds
     room.admin = null;
 
-    // Pause everyone immediately — that part should not wait for the grace window.
-    broadcastToPeers(room, { type: 'heartbeat', pos: 0, state: 'paused', t: Date.now() });
-    // ...and say why, so listeners can show "waiting for host" instead of going on
-    // looking healthily connected to a room that no longer has one.
+    // Say the host has gone, and let listeners pause where they are.
+    //
+    // This used to send a synthetic heartbeat of {pos: 0, state: 'paused'}, which
+    // every listener dutifully seeked to — throwing away the room's position. That
+    // was survivable when the room simply died afterwards. Now that a listener can
+    // take the room over, it meant every handover restarted the piece from the
+    // beginning. The server does not track position and has no business inventing
+    // one; host_status says what happened, and the clients pause in place.
     broadcastToPeers(room, { type: 'host_status', present: false, graceMs: ADMIN_GRACE_MS });
 
     if (ADMIN_GRACE_MS > 0) {
@@ -237,6 +388,11 @@ function removeFromRoom(ws) {
     }
   } else {
     room.peers.delete(ws);
+  }
+  if (room.offer && (room.offer.target === ws || room.offer.from === ws)) {
+    const other = room.offer.target === ws ? room.offer.from : room.offer.target;
+    if (other && other.readyState === 1) send(other, { type: 'host_offer_cancelled' });
+    clearOffer(room);
   }
 
   if (!room.admin && room.peers.size === 0) {
@@ -267,6 +423,7 @@ function sendRoomSync(roomCode) {
       ms:     d ? d.ms : null,
       state:  d ? d.state : 'joining',
       ready:  d ? d.ready === true : false,
+      canHost: canHost(peer),
       stale:  d ? (now - d.at) > REPORT_STALE_MS : true,
     });
   });
@@ -343,6 +500,7 @@ function closeRoom(roomCode, reason) {
   room.peers.forEach(peer => { peer.meta.room = null; peer.meta.role = null; peer.meta.drift = null; });
   if (room.admin) { room.admin.meta.room = null; room.admin.meta.role = null; }
 
+  clearOffer(room);
   room.peers.clear();
   room.admin = null;
   rooms.delete(roomCode);

@@ -24,6 +24,16 @@ const btnCopy         = $('btnCopy');
 const infoVideo       = $('infoVideo');
 const videoWarn       = $('videoWarn');
 const chkAutoFollow   = $('chkAutoFollow');
+const hostOffer       = $('hostOffer');
+const btnAcceptHost   = $('btnAcceptHost');
+const btnDeclineHost  = $('btnDeclineHost');
+const claimBox        = $('claimBox');
+const btnClaim        = $('btnClaim');
+const handoverOpts    = $('handoverOpts');
+const chkLeaveAfter   = $('chkLeaveAfter');
+const pendingOffer    = $('pendingOffer');
+const pendingOfferText= $('pendingOfferText');
+const btnCancelOffer  = $('btnCancelOffer');
 const roomSync        = $('roomSync');
 const syncVerdict     = $('syncVerdict');
 const syncWorst       = $('syncWorst');
@@ -37,6 +47,7 @@ let selectedRole = 'admin';
 // worker, or it silently behaves as a host the second time the popup is opened.
 let connectedRole = null;
 let autoFollow    = true;
+let hostPresent   = true;
 let currentServerUrl = '';
 let currentRoomCode  = '';
 let currentVideoId   = null;   // what the room is playing, per the host
@@ -81,6 +92,7 @@ btnConnect.addEventListener('click', () => {
 // ── Disconnect ──
 btnDisconnect.addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'disconnect' });
+  clearWaiting();
   connectedRole = null;
   resetCloseBtn();
   btnCloseRoom.classList.add('hidden');
@@ -90,6 +102,37 @@ btnDisconnect.addEventListener('click', () => {
   roomSync.classList.add('hidden');
   syncList.textContent = '';
 });
+
+// ── Handing the room over ──
+btnAcceptHost.addEventListener('click', () => {
+  hostOffer.classList.add('hidden');
+  chrome.runtime.sendMessage({ type: 'nominate_response', accept: true });
+});
+btnDeclineHost.addEventListener('click', () => {
+  hostOffer.classList.add('hidden');
+  chrome.runtime.sendMessage({ type: 'nominate_response', accept: false });
+});
+
+btnClaim.addEventListener('click', () => {
+  btnClaim.disabled = true;
+  btnClaim.textContent = 'Taking over…';
+  chrome.runtime.sendMessage({ type: 'claim' });
+});
+
+btnCancelOffer.addEventListener('click', () => {
+  pendingOffer.classList.add('hidden');
+  chrome.runtime.sendMessage({ type: 'nominate_cancel' });
+});
+
+function nominate(targetId) {
+  chrome.runtime.sendMessage({
+    type: 'nominate', targetId, alsoLeave: chkLeaveAfter.checked,
+  }, () => {
+    if (chrome.runtime.lastError) return;
+    pendingOfferText.textContent = `Waiting for ${targetId}…`;
+    pendingOffer.classList.remove('hidden');
+  });
+}
 
 // ── End the session for everyone ──
 // Two-step, because it is not undoable and it affects other people: the room is
@@ -157,17 +200,13 @@ chrome.runtime.onMessage.addListener((msg) => {
   switch (msg.type) {
 
     case 'room_joined':
+      clearWaiting();
       connectedRole = msg.role;
       showScreen('connected');
       setStatus('connected');
       infoRoom.textContent = msg.room || currentRoomCode;
-      infoRole.textContent = msg.role === 'admin' ? '🎻 Host' : '🎧 Listener';
       infoPeers.textContent = msg.peerCount || 0;
-      adminControls.classList.toggle('hidden', msg.role !== 'admin');
-      peerStatus.classList.toggle('hidden', msg.role !== 'peer');
-      roomSync.classList.toggle('hidden', msg.role !== 'admin');
-      btnCloseRoom.classList.toggle('hidden', msg.role !== 'admin');
-      resetCloseBtn();
+      applyRoleToScreen(msg.role);
       resetConnectBtn();
 
       // Show mobile share link for admin
@@ -188,6 +227,64 @@ chrome.runtime.onMessage.addListener((msg) => {
       renderRoomSync(msg);
       break;
 
+    case 'host_offer':
+      hostOffer.classList.remove('hidden');
+      break;
+
+    case 'host_offer_cancelled':
+      hostOffer.classList.add('hidden');
+      break;
+
+    case 'host_offer_expired':
+      pendingOffer.classList.add('hidden');
+      showError(`${msg.targetId} did not answer.`);
+      break;
+
+    case 'host_offer_declined':
+      pendingOffer.classList.add('hidden');
+      showError(`${msg.targetId} declined.`);
+      break;
+
+    // The role we are playing has changed under us; the whole screen means
+    // something different now.
+    case 'role_changed':
+      connectedRole = msg.role;
+      hostOffer.classList.add('hidden');
+      pendingOffer.classList.add('hidden');
+      claimBox.classList.add('hidden');
+      applyRoleToScreen(msg.role);
+      showError(msg.becameHost ? 'You are now the host.' : `${msg.hostId} is now the host.`);
+      break;
+
+    // Not in the room yet, but not failed either. Showing the room code matters:
+    // "waiting for violin-sesion" makes a typo visible, where a bare spinner hides
+    // it behind something that looks like patience.
+    case 'waiting_for_room': {
+      showScreen('connected');
+      setStatus('connecting');
+      clearSessionInfo();          // we are not in a room; do not look like we are
+      infoRoom.textContent = msg.room || '—';
+      infoRole.textContent = '⏳ Waiting';
+      const late = msg.waitedMs > msg.patienceMs;
+      showWaiting(late
+        ? `Still no room called "${msg.room}" — check the code with the host.`
+        : `Waiting for the host to start "${msg.room}"…`);
+      break;
+    }
+
+    // The server refused the join outright — anything we cannot wait out.
+    case 'error':
+      showScreen('connect');
+      setStatus('error');
+      resetConnectBtn();
+      showError(msg.message || 'The server refused that.');
+      break;
+
+    case 'demoted_on_join':
+      applyRoleToScreen('peer');
+      showError(msg.message || 'Someone else is hosting — you joined as a listener.');
+      break;
+
     case 'room_video':
       currentVideoId = msg.videoId || null;
       infoVideo.textContent = msg.title || msg.videoId || '—';
@@ -199,13 +296,10 @@ chrome.runtime.onMessage.addListener((msg) => {
     case 'room_closed':
       connectedRole = null;
       resetCloseBtn();
-      btnCloseRoom.classList.add('hidden');
-      videoWarn.classList.add('hidden');
+      clearSessionInfo();
       showScreen('connect');
       setStatus('error');
       resetConnectBtn();
-      roomSync.classList.add('hidden');
-      syncList.textContent = '';
       showError(msg.reason === 'host disconnected'
         ? 'Host disconnected — the room was closed.'
         : 'The room was closed.');
@@ -214,20 +308,24 @@ chrome.runtime.onMessage.addListener((msg) => {
     // Host is missing but the room is still held open for them. Say so rather than
     // continuing to present a healthy session.
     case 'host_status':
-      if (msg.present === false) {
+      hostPresent = msg.present !== false;
+      if (!hostPresent) {
         setStatus('connecting');
         infoRole.textContent = '⚠️ Host disconnected';
       } else {
         setStatus('connected');
+        infoRole.textContent = connectedRole === 'admin' ? '🎻 Host' : '🎧 Listener';
       }
+      // Taking over is offered only while the room actually has no host.
+      claimBox.classList.toggle('hidden', hostPresent || connectedRole !== 'peer');
+      btnClaim.disabled = false;
+      btnClaim.textContent = 'Take over as host';
       break;
 
     case 'connection_status':
       if (msg.status === 'disconnected') {
         connectedRole = null;
-        videoWarn.classList.add('hidden');
-        roomSync.classList.add('hidden');
-        syncList.textContent = '';
+        clearSessionInfo();
         showScreen('connect');
         setStatus('error');
         resetConnectBtn();
@@ -252,14 +350,17 @@ setInterval(() => {
     // never sent us anything to react to, so notice here rather than going on
     // showing a live session that ended.
     if (!status.connected) {
-      infoClock.textContent = '—';
+      // ...unless we are deliberately waiting for a room that does not exist yet,
+      // which is its own state and has already drawn itself.
+      if (status.waitingForRoom) return;
       if (screenConnected.classList.contains('active')) {
         connectedRole = null;
-        videoWarn.classList.add('hidden');
-        roomSync.classList.add('hidden');
+        clearSessionInfo();
         showScreen('connect');
         setStatus('error');
         resetConnectBtn();
+      } else {
+        infoClock.textContent = '—';
       }
       return;
     }
@@ -293,15 +394,26 @@ chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
       autoFollow = status.autoFollow;
       chkAutoFollow.checked = autoFollow;
     }
+    // The claim panel used to be set only when a host_status message arrived while
+    // the popup happened to be open. Opening it afterwards showed nothing — which is
+    // exactly the moment someone goes looking for it.
+    if (typeof status.hostPresent === 'boolean') {
+      hostPresent = status.hostPresent;
+      claimBox.classList.toggle('hidden', hostPresent || status.role !== 'peer');
+    }
+    if (status.waitingForRoom) {
+      const w = status.waitingForRoom;
+      infoRole.textContent = '⏳ Waiting';
+      setStatus('connecting');
+      showWaiting(w.waitedMs > w.patienceMs
+        ? `Still no room called "${w.room}" — check the code with the host.`
+        : `Waiting for the host to start "${w.room}"…`);
+    }
     showScreen('connected');
     setStatus('connected');
     infoRoom.textContent  = status.roomCode || '—';
-    infoRole.textContent  = status.role === 'admin' ? '🎻 Host' : '🎧 Listener';
-    infoPeers.textContent = status.peerCount || 0;   // ← fix
-    adminControls.classList.toggle('hidden', status.role !== 'admin');
-    peerStatus.classList.toggle('hidden', status.role !== 'peer');
-    btnCloseRoom.classList.toggle('hidden', status.role !== 'admin');
-    resetCloseBtn();
+    infoPeers.textContent = status.peerCount || 0;
+    applyRoleToScreen(status.role);
     // A popup opened mid-session has missed every broadcast so far — the worker
     // keeps the last one so it doesn't sit blank until the next flush.
     if (status.role === 'admin' && status.roomSync) renderRoomSync(status.roomSync);
@@ -472,6 +584,25 @@ function renderRoomSync(msg) {
     }
 
     row.append(id, state, ms);
+
+    // Only the host sees these, and only where a promotion would actually work.
+    // Saying WHY a row cannot host is the difference between a considered UI and
+    // one that looks broken — a phone has no player-state path at all.
+    if (connectedRole === 'admin' && !l.stale) {
+      if (l.canHost) {
+        const b = document.createElement('button');
+        b.className = 'btn-makehost';
+        b.textContent = 'Make host';
+        b.addEventListener('click', () => nominate(l.id));
+        row.appendChild(b);
+      } else {
+        const why = document.createElement('span');
+        why.className = 'row-why';
+        why.textContent = l.client === 'mobile' ? 'phone — cannot host' : 'not ready';
+        row.appendChild(why);
+      }
+    }
+
     syncList.appendChild(row);
   });
 }
@@ -493,6 +624,19 @@ function updateShareLink() {
   }
 }
 
+// Role can change mid-session now, so what the connected screen shows cannot be
+// decided once at join time.
+function applyRoleToScreen(role) {
+  infoRole.textContent = role === 'admin' ? '🎻 Host' : '🎧 Listener';
+  adminControls.classList.toggle('hidden', role !== 'admin');
+  peerStatus.classList.toggle('hidden', role !== 'peer');
+  roomSync.classList.toggle('hidden', role !== 'admin');
+  btnCloseRoom.classList.toggle('hidden', role !== 'admin');
+  handoverOpts.classList.toggle('hidden', role !== 'admin');
+  if (role !== 'peer') claimBox.classList.add('hidden');
+  resetCloseBtn();
+}
+
 function showScreen(name) {
   screenConnect.classList.remove('active');
   screenConnected.classList.remove('active');
@@ -506,10 +650,61 @@ function setStatus(s) {
 }
 
 function showError(msg) {
-  let el = document.querySelector('.error-msg');
-  if (!el) { el = document.createElement('p'); el.className = 'error-msg'; btnConnect.insertAdjacentElement('afterend', el); }
+  // Put it wherever the user is actually looking. This used to insert after the
+  // Connect button — which lives on the JOIN screen — so every message raised while
+  // connected was written into a hidden screen and never seen: a declined handover,
+  // a lapsed offer, "you are now the host", even losing the server.
+  document.querySelectorAll('.error-msg').forEach(e => e.remove());
+  const el = document.createElement('p');
+  el.className = 'error-msg';
+  if (screenConnected.classList.contains('active')) {
+    screenConnected.insertBefore(el, screenConnected.firstChild);
+  } else {
+    btnConnect.insertAdjacentElement('afterend', el);
+  }
   el.textContent = msg;
-  setTimeout(() => { el.textContent = ''; }, 3000);
+  setTimeout(() => el.remove(), 5000);
+}
+
+// Anything on screen that describes a live session has to go the moment we are not
+// in one. Leaving it up meant a client whose server had died still showed the video
+// title, the listener count, the clock offset and the whole roster — a healthy room,
+// with nobody playing anything. The popup was reporting the last thing it knew
+// rather than what was true.
+function clearSessionInfo() {
+  infoVideo.textContent = '—';
+  infoPeers.textContent = '0';
+  infoClock.textContent = '—';
+  currentVideoId = null;
+  roomSync.classList.add('hidden');
+  syncList.textContent = '';
+  syncVerdict.textContent = '—';
+  syncWorst.textContent = '';
+  videoWarn.classList.add('hidden');
+  hostOffer.classList.add('hidden');
+  pendingOffer.classList.add('hidden');
+  claimBox.classList.add('hidden');
+  adminControls.classList.add('hidden');
+  peerStatus.classList.add('hidden');
+  btnCloseRoom.classList.add('hidden');
+  handoverOpts.classList.add('hidden');
+}
+
+// A persistent line, unlike showError's three-second flash: this state can last as
+// long as the host takes to arrive, and the user needs to be able to read it.
+function showWaiting(text) {
+  let el = document.querySelector('.waiting-msg');
+  if (!el) {
+    el = document.createElement('p');
+    el.className = 'waiting-msg';
+    screenConnected.insertBefore(el, screenConnected.firstChild);
+  }
+  el.textContent = text;
+}
+
+function clearWaiting() {
+  const el = document.querySelector('.waiting-msg');
+  if (el) el.remove();
 }
 
 function resetConnectBtn() {

@@ -70,6 +70,19 @@
       </div>
       <div id="videoWarn" class="video-warn hidden"></div>
 
+      <div id="hostOffer" class="host-offer hidden">
+        <p class="offer-text">The host wants to hand the room over to you.</p>
+        <div class="offer-actions">
+          <button class="btn-accept" id="btnAcceptHost">Accept</button>
+          <button class="btn-decline" id="btnDeclineHost">Decline</button>
+        </div>
+      </div>
+
+      <div id="claimBox" class="claim-box hidden">
+        <p class="claim-text">The host has left. You can take over the room.</p>
+        <button class="btn-claim" id="btnClaim">Take over as host</button>
+      </div>
+
       <div id="roomSync" class="room-sync hidden">
         <div class="room-sync-head">
           <span class="room-sync-verdict" id="syncVerdict">—</span>
@@ -80,6 +93,14 @@
 
       <div id="adminControls" class="admin-controls hidden">
         <p class="admin-hint">Play / pause on YouTube as normal.<br/>All listeners follow you automatically.</p>
+        <label class="follow-toggle" id="handoverOpts">
+          <input type="checkbox" id="chkLeaveAfter" />
+          <span>Leave the room after handing over</span>
+        </label>
+        <div class="pending-offer hidden" id="pendingOffer">
+          <span id="pendingOfferText">Waiting…</span>
+          <button class="btn-copy" id="btnCancelOffer">Cancel</button>
+        </div>
         <div class="mobile-share hidden" id="mobileShare">
           <p class="share-label">📱 Share with mobile listeners:</p>
           <div class="share-url" id="shareUrl"></div>

@@ -62,7 +62,19 @@
   let seekSettleUntil = 0;
   let startSettleUntil = 0;
 
-  const WATCHDOG_TIMEOUT = 600;
+  // Deliberately patient. Chrome throttles timers in a backgrounded tab to roughly
+  // once a second, so a host who switches to another app starves the heartbeat below
+  // any tighter threshold — and every listener pauses, then restarts when they come
+  // back. That is a normal thing for a performer to do, and it made the room stutter
+  // every time.
+  //
+  // 600ms was chosen when this was the only way to notice a host had gone. It no
+  // longer is: the server sends host_status the instant the socket drops, and the
+  // host reports off-video when it navigates away. This is now the backstop for the
+  // remaining case — connected, but not reporting — and can afford to wait.
+  const WATCHDOG_TIMEOUT = 2000;   // floor
+  const WATCHDOG_MAX     = 9000;   // ceiling — beyond this the host really has gone
+  const BEAT_GAPS_KEPT   = 12;
   // The sampling rate of the whole loop. Every correction waits at least one of
   // these to notice anything, so it sets the floor on detection latency. On a LAN
   // the extra traffic is nothing — 10/sec/listener of ~80 bytes.
@@ -366,7 +378,14 @@
   // The id is what sync depends on, so it still goes out immediately. The title is
   // cosmetic and allowed to catch up: a change in EITHER is worth re-reporting, and
   // a short burst of re-checks after a navigation gives the title time to settle.
-  function reportVideo(force) {
+  // `suppressHold` is for the one case where the video id changes as far as this
+  // tab is concerned but nothing about the room did: taking over as host. A listener
+  // has never called this, so its reportedVideoId is null, and without the flag
+  // becoming host looks exactly like navigating to a new video — the room gets held
+  // and every listener is restarted for no reason. A host who had held the role
+  // before still had the id recorded, which is why handing back was seamless and
+  // handing to a newcomer was not.
+  function reportVideo(force, opts) {
     const id = currentVideoId();
     if (!id) return;
     const title = currentVideoTitle();
@@ -376,7 +395,7 @@
     // even been told what it is yet, let alone loaded it, so starting now
     // guarantees the room begins out of sync. Hold, and let the host start when
     // the roster says everyone is with them.
-    if (role === 'admin' && id !== reportedVideoId) {
+    if (role === 'admin' && id !== reportedVideoId && !(opts && opts.suppressHold)) {
       cancelAutoplayUntil = Date.now() + 4000;
       pause();
     }
@@ -395,6 +414,10 @@
   // document, so a change has to be watched for rather than waited on. The event is
   // the fast path; the href check in the state poller is the backstop for when
   // YouTube renames it or stops firing it.
+  document.addEventListener('visibilitychange', () => {
+    if (role === 'admin') reportPlayerState();
+  });
+
   document.addEventListener('yt-navigate-finish', () => {
     // Coming back to a watch page inside the SPA never reloads the document, so
     // nothing re-runs the init. Pick the session back up by hand.
@@ -505,13 +528,27 @@
     // Stamp the clock at the same instant we read the position. The hop to the
     // background worker is async, so timestamping there would attribute the
     // messaging delay to playback and report a position slightly in the past.
-    sendToWorker({ type: 'player_state', pos, state, localT: Date.now() });
+    // Chrome throttles timers in a hidden tab, and how hard is not a fixed number:
+    // it is worse on battery and worse the longer the tab has been hidden. Rather
+    // than keep guessing a watchdog value that covers the worst case, say plainly
+    // that heartbeats are about to be sparse and let listeners be patient on purpose.
+    sendToWorker({ type: 'player_state', pos, state, localT: Date.now(), hidden: document.hidden });
     updateAdminBadge();   // "press play" has to appear and clear with the player
   }
 
   function attachAdminListeners() {
     const v = getVideo();
     if (!v) { setTimeout(attachAdminListeners, 500); return; }
+
+    // Called on join, on becoming host, and after navigation, so the element
+    // listeners are bound once per element while the poller is always refreshed.
+    // Binding twice reports every event twice.
+    if (v.__syncphonyAdminBound) {
+      clearInterval(statePoller);
+      statePoller = setInterval(reportPlayerState, HEARTBEAT_MS);
+      return;
+    }
+    v.__syncphonyAdminBound = true;
     console.log('[Syncphony] Admin listeners attached to video element');
     ['play', 'pause', 'seeking', 'waiting', 'canplay'].forEach(evt => {
       v.addEventListener(evt, reportPlayerState);
@@ -537,15 +574,32 @@
   function applyHeartbeat(msg) {
     // Recorded before any early return: a heartbeat arrived, and whether we act on
     // it is a separate question from whether the host is alive and what it is doing.
-    lastHeartbeatAt = Date.now();
     lastHostState   = msg.state || null;
 
     const v = getVideo();
-    if (!v) return;
+    if (!v) { lastHeartbeatAt = Date.now(); return; }
 
     clearTimeout(watchdogTimer);
+    const beatAt = Date.now();
+    // "The host has stopped" means much slower than the host's OWN current rate —
+    // not slower than some number chosen in advance.
+    //
+    // Chrome throttles a backgrounded tab, but by how much is not a constant: it
+    // depends on battery, on how long the tab has been hidden, and on which signal
+    // Chrome decides applies. Two fixed guesses were wrong in turn, and document.hidden
+    // does not even become true when the user switches to another APPLICATION — only
+    // when the tab is not the active one. So stop predicting it and measure it.
+    if (lastHeartbeatAt) {
+      beatGaps.push(beatAt - lastHeartbeatAt);
+      if (beatGaps.length > BEAT_GAPS_KEPT) beatGaps.shift();
+    }
+    lastHeartbeatAt = beatAt;
+
+    const worstGap = beatGaps.length ? Math.max(...beatGaps) : 0;
+    const patience = Math.min(WATCHDOG_MAX, Math.max(WATCHDOG_TIMEOUT, worstGap * 3));
     watchdogTimer = setTimeout(() => {
-      console.log('[Syncphony] Watchdog fired — pausing');
+      console.log(`[Syncphony] Watchdog fired — no heartbeat for ${Date.now() - beatAt}ms ` +
+                  `(patience ${Math.round(patience)}ms, recent worst gap ${worstGap}ms) — pausing`);
       abortStart();
       releaseTrim();
       pause();
@@ -553,7 +607,7 @@
       // reporting a drift figure from before the host went away.
       updateBadgeDrift(null, 'host stopped');
       reportDrift(null, 'host-quiet');
-    }, WATCHDOG_TIMEOUT);
+    }, patience);
 
     // Right timeline, wrong piece. Seeking this video to the host's position would
     // be actively wrong rather than merely useless, so refuse and say so.
@@ -608,6 +662,8 @@
       reportDrift(null, 'syncing');
       return;
     }
+
+    if (justDemoted) { justDemoted = false; lastState = state; }
 
     const transitioned = state !== lastState;
     lastState = state;
@@ -891,6 +947,32 @@
         updateBadgePeerCount(msg.count);
         break;
 
+      // The room is swapping hosts. Heartbeats stop for a moment while it lands, so
+      // hold position rather than letting the watchdog pause perfectly good audio.
+      case 'host_changing':
+        clearTimeout(watchdogTimer);
+        watchdogTimer = setTimeout(() => {
+          abortStart(); releaseTrim(); pause();
+          updateBadgeDrift(null, 'host stopped');
+        }, 2500);
+        break;
+
+      case 'role_changed':
+        hideClaimOffer();
+        beatGaps = [];   // a new host reports at its own rate; learn it afresh
+        if (msg.becameHost)   becomeHost();
+        else if (msg.wasHost) becomeListener();
+        else showNotice(`${msg.hostId} is now the host.`);
+        break;
+
+      case 'host_offer':
+        showHostOffer(msg.fromId, msg.expiresIn || 15000);
+        break;
+
+      case 'host_offer_cancelled':
+        hideHostOffer();
+        break;
+
       // Only the host is sent this.
       case 'room_sync':
         roomSync = msg;
@@ -899,6 +981,8 @@
       // The room no longer exists. Drop everything and stop presenting as joined.
       case 'room_closed':
         console.log('[Syncphony] Room closed:', msg.reason);
+        hideClaimOffer();
+        hideHostOffer();
         role = null;
         roomVideoId = null;
         reportedVideoId = null;
@@ -917,8 +1001,18 @@
 
       // Host is missing but the room is still being held for them.
       case 'host_status':
-        if (role === 'peer') {
-          updateBadgeDrift(null, msg.present === false ? 'host gone…' : 'host back');
+        if (role !== 'peer') break;
+        if (msg.present === false) {
+          // Pause where we are. The server no longer invents a position to seek to,
+          // so whoever takes the room over resumes it where it actually was.
+          abortStart();
+          releaseTrim();
+          pause();
+          updateBadgeDrift(null, 'host gone…');
+          showClaimOffer(msg.graceMs || 30000);
+        } else {
+          hideClaimOffer();
+          updateBadgeDrift(null, 'host back');
         }
         break;
 
@@ -1032,6 +1126,52 @@
     document.body.appendChild(el);
   }
 
+  // ─── Switching role mid-session ───────────────────────────────────────────
+  // Everything in this file hangs off `role`, and until now it was set once at
+  // connect. Handing the room over means both sides change what they are while
+  // playback continues, so each direction has to tear down the machinery of the
+  // role it is leaving and stand up the machinery of the one it is joining.
+  function becomeHost() {
+    console.log('[Syncphony] We are now the host');
+    role = 'admin';
+
+    clearInterval(statusPoller); statusPoller = null;   // listener reporting
+    cancelCountdown();
+    abortStart();
+    releaseTrim();
+    clearTimeout(watchdogTimer);
+    breachSince = 0;
+    wasMismatched = false;
+    lastState = null;
+    lastBeat  = null;
+    adminBadgeText = null;
+
+    showStatusBadge(role, true);
+    waitForVideo(attachAdminListeners);
+    // Declare the room's video, but do NOT treat taking over as a video change:
+    // we are already playing exactly what the room is playing, in sync with it.
+    reportVideo(true, { suppressHold: true });
+    showNotice('You are now the host — the room follows your playback.');
+  }
+
+  function becomeListener() {
+    console.log('[Syncphony] We are now a listener');
+    role = 'peer';
+
+    clearInterval(statePoller); statePoller = null;    // stop driving the room
+    adminBadgeText = null;
+    // We were setting the room's position a moment ago, so we are already exactly
+    // where it is. Adopting the first heartbeat's state rather than treating it as
+    // a fresh transition avoids pre-buffering and restarting audio that is correct.
+    justDemoted = true;
+
+    showStatusBadge(role, true);
+    renderBadgeToggle();
+    clearInterval(statusPoller);
+    statusPoller = setInterval(reportStatus, 1000);
+    reportStatus();
+  }
+
   // ─── Status badge ─────────────────────────────────────────────────────────
   function showStatusBadge(r, connected) {
     let badge = document.getElementById('syncphony-badge');
@@ -1105,6 +1245,125 @@
     host.appendChild(btn);
   }
 
+  // The room is going to close unless somebody takes it. Nobody has the popup open
+  // at that moment — they are watching a video — so this has to be on the page, for
+  // the same reason the nomination offer is.
+  let claimTimer = null;
+
+  function showClaimOffer(graceMs) {
+    if (document.getElementById('syncphony-claim')) return;
+    if (!isReady()) return;   // the server would refuse us anyway, and say so unhelpfully
+
+    const el = document.createElement('div');
+    el.id = 'syncphony-claim';
+    Object.assign(el.style, {
+      position: 'fixed', bottom: '74px', right: '24px', zIndex: '99999',
+      background: 'rgba(15,15,20,0.97)', color: '#fff',
+      fontFamily: 'system-ui, sans-serif', fontSize: '13px',
+      padding: '11px 14px', borderRadius: '10px', maxWidth: '300px',
+      pointerEvents: 'auto', lineHeight: '1.45',
+      boxShadow: '0 2px 14px rgba(0,0,0,0.5)',
+      border: '1px solid rgba(249,115,22,0.6)',
+    });
+    const text = document.createElement('div');
+    text.textContent = 'The host has left. The room closes unless someone takes over.';
+    const count = document.createElement('div');
+    count.style.cssText = 'opacity:0.6;font-size:11px;margin-top:3px';
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:8px;margin-top:9px';
+    row.appendChild(offerButton('Take over as host', '#f97316', () => {
+      hideClaimOffer();
+      sendToWorker({ type: 'claim' });
+    }));
+    el.append(text, count, row);
+    document.body.appendChild(el);
+
+    const endsAt = Date.now() + graceMs;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+      count.textContent = `room closes in ${left}s`;
+      if (left <= 0) hideClaimOffer();
+    };
+    tick();
+    claimTimer = setInterval(tick, 250);
+  }
+
+  function hideClaimOffer() {
+    clearInterval(claimTimer);
+    claimTimer = null;
+    const el = document.getElementById('syncphony-claim');
+    if (el) el.remove();
+  }
+
+  // The nominee may well not have the popup open, so the offer has to reach them
+  // where they are — on the page, like the follow countdown.
+  let hostOfferTimer = null;
+
+  function showHostOffer(fromId, expiresIn) {
+    hideHostOffer();
+    const el = document.createElement('div');
+    el.id = 'syncphony-host-offer';
+    Object.assign(el.style, {
+      position: 'fixed', bottom: '74px', right: '24px', zIndex: '99999',
+      background: 'rgba(15,15,20,0.97)', color: '#fff',
+      fontFamily: 'system-ui, sans-serif', fontSize: '13px',
+      padding: '11px 14px', borderRadius: '10px', maxWidth: '300px',
+      pointerEvents: 'auto', lineHeight: '1.45',
+      boxShadow: '0 2px 14px rgba(0,0,0,0.5)',
+      border: '1px solid rgba(249,115,22,0.6)',
+    });
+
+    const text = document.createElement('div');
+    text.textContent = 'The host wants to hand the room over to you.';
+    const count = document.createElement('div');
+    count.style.cssText = 'opacity:0.6;font-size:11px;margin-top:3px';
+
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:8px;margin-top:9px';
+    row.append(
+      offerButton('Accept',  '#22c55e', () => respondToOffer(true)),
+      offerButton('Decline', '#94a3b8', () => respondToOffer(false)),
+    );
+
+    el.append(text, count, row);
+    document.body.appendChild(el);
+
+    const endsAt = Date.now() + expiresIn;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+      count.textContent = `expires in ${left}s`;
+      if (left <= 0) hideHostOffer();
+    };
+    tick();
+    hostOfferTimer = setInterval(tick, 250);
+  }
+
+  function offerButton(label, color, onClick) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    Object.assign(b.style, {
+      background: 'transparent', border: `1px solid ${color}`, color,
+      borderRadius: '6px', padding: '4px 12px', fontSize: '12px',
+      cursor: 'pointer', fontFamily: 'inherit',
+    });
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function respondToOffer(accept) {
+    hideHostOffer();
+    sendToWorker({ type: 'nominate_response', accept });
+  }
+
+  function hideHostOffer() {
+    clearInterval(hostOfferTimer);
+    hostOfferTimer = null;
+    const el = document.getElementById('syncphony-host-offer');
+    if (el) el.remove();
+  }
+
+  function showNotice(text) { showOrphanStyleNotice(text); }
+
   function showOrphanStyleNotice(text) {
     let el = document.getElementById('syncphony-notice');
     if (el) el.remove();
@@ -1124,6 +1383,8 @@
 
   // The host is on the YouTube page, not in the popup, so this is where the answer
   // to "can I start yet?" has to appear.
+  let justDemoted    = false;   // was the host a moment ago; already in position
+  let beatGaps       = [];      // recent heartbeat intervals, for sizing the watchdog
   let adminBadgeText = null;
 
   function updateAdminBadge() {
